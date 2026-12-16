@@ -2,8 +2,8 @@ import { Chess } from 'chessops/chess';
 import { parseFen } from 'chessops/fen';
 import { makeSan } from 'chessops/san';
 import { parseUci } from 'chessops/util';
-import type { EngineManager } from '../engine/EngineManager.ts';
-import type { MoveExplanation, MoveNode, StoredGame } from '../types/chess.ts';
+import type { FixedSearchOptions, FixedSearchResult } from '../engine/EngineManager.ts';
+import type { MoveAnalysis, MoveExplanation, MoveNode, StoredGame } from '../types/chess.ts';
 import { buildMoveAnalysis, computeGameAccuracySummary } from './accuracy.ts';
 import { buildEngineGroundedExplanation } from './explainer.ts';
 import { getMainlineNodes, recalcSummaryMetadata } from './pgnService.ts';
@@ -11,6 +11,11 @@ import { saveGameToDb } from '../storage/db.ts';
 
 export const PASS_DEPTHS = [10, 14, 18] as const;
 export const SUFFICIENT_DEPTH = 14;
+
+export interface SearchEnginePort {
+  ensureReady(forceReverify?: boolean): Promise<void>;
+  searchFixed(fen: string, options: FixedSearchOptions): Promise<FixedSearchResult>;
+}
 
 function uciToSan(fen: string, uci: string): string {
   if (!uci) return '';
@@ -23,19 +28,90 @@ function uciToSan(fen: string, uci: string): string {
   return makeSan(pos.value, move);
 }
 
+export function countCompletedAtDepth(mainline: MoveNode[], depth: number): number {
+  let count = 0;
+  for (const node of mainline) {
+    if (node.analysis && node.analysis.depth >= depth) {
+      count++;
+    }
+  }
+  return count;
+}
+
+export interface AnalysisButtonState {
+  primaryLabel: string;
+  primaryTargetDepth: number;
+  showDeepen: boolean;
+}
+
+export function getAnalysisButtonState(
+  game: StoredGame | undefined,
+  isRunning: boolean
+): AnalysisButtonState {
+  if (isRunning) {
+    return {
+      primaryLabel: 'Pause Analysis',
+      primaryTargetDepth: game?.analysisTargetDepth || 14,
+      showDeepen: false,
+    };
+  }
+
+  const total = game?.totalMainlinePlies ?? 0;
+  const target = game?.analysisTargetDepth ?? 0;
+  const mainline = game ? getMainlineNodes(game.rootChildren) : [];
+  const doneAtTarget = target > 0 ? countCompletedAtDepth(mainline, target) : 0;
+  const anyAnalyzed = mainline.filter((n) => Boolean(n.analysis)).length;
+
+  if (total > 0 && target > 0 && doneAtTarget < total && (doneAtTarget > 0 || anyAnalyzed > 0)) {
+    return {
+      primaryLabel: `Resume d${target} (${doneAtTarget}/${total})`,
+      primaryTargetDepth: target,
+      showDeepen: false,
+    };
+  }
+
+  if (total > 0 && doneAtTarget >= total && target >= 14) {
+    return {
+      primaryLabel: `Analyzed d${target}`,
+      primaryTargetDepth: target,
+      showDeepen: target < 18,
+    };
+  }
+
+  return {
+    primaryLabel: 'Analyze Game',
+    primaryTargetDepth: 14,
+    showDeepen: false,
+  };
+}
+
 export interface FullGameAnalysisCallbacks {
-  onProgress: (updatedGame: StoredGame, currentPly: number, totalPlies: number, passDepth: number) => void;
+  onProgress: (
+    updatedGame: StoredGame,
+    completedAtPass: number,
+    totalPlies: number,
+    passDepth: number
+  ) => void;
   onComplete: (updatedGame: StoredGame) => void;
   onError: (err: Error) => void;
+  persistGame?: (game: StoredGame) => Promise<void>;
+}
+
+async function defaultPersist(game: StoredGame): Promise<void> {
+  if (typeof indexedDB !== 'undefined') {
+    await saveGameToDb(game);
+  }
 }
 
 export async function runProgressiveFullGameAnalysis(
-  engine: EngineManager,
+  engine: SearchEnginePort,
   game: StoredGame,
   targetMaxDepth: number,
   signal: AbortSignal,
   callbacks: FullGameAnalysisCallbacks
 ): Promise<void> {
+  const persist = callbacks.persistGame ?? defaultPersist;
+
   try {
     await engine.ensureReady();
     const mainline = getMainlineNodes(game.rootChildren);
@@ -49,10 +125,23 @@ export async function runProgressiveFullGameAnalysis(
       passes.push(targetMaxDepth as 10 | 14 | 18);
     }
 
-    let workingGame = game;
+    // Immediately record the requested target depth and actual moves completed at that depth
+    let workingGame = recalcSummaryMetadata(
+      game,
+      computeGameAccuracySummary(mainline, targetMaxDepth)
+    );
+    await persist(workingGame);
 
     for (const passDepth of passes) {
       if (signal.aborted) break;
+
+      // Skip passes that have already been completed for every move
+      const remainingInPass = mainline.some(
+        (node) => !(node.analysis && node.analysis.depth >= passDepth)
+      );
+      if (!remainingInPass) {
+        continue;
+      }
 
       for (let idx = 0; idx < mainline.length; idx++) {
         if (signal.aborted) break;
@@ -120,11 +209,12 @@ export async function runProgressiveFullGameAnalysis(
           node.analysis.explanation = existingExplanation;
         }
 
-        const summary = computeGameAccuracySummary(mainline, passDepth);
+        const summary = computeGameAccuracySummary(mainline, targetMaxDepth);
         workingGame = recalcSummaryMetadata(workingGame, summary);
 
-        await saveGameToDb(workingGame);
-        callbacks.onProgress(workingGame, idx + 1, mainline.length, passDepth);
+        await persist(workingGame);
+        const completedAtPass = countCompletedAtDepth(mainline, passDepth);
+        callbacks.onProgress(workingGame, completedAtPass, mainline.length, passDepth);
       }
     }
 
@@ -139,8 +229,13 @@ export async function runProgressiveFullGameAnalysis(
   }
 }
 
+export interface ExplainMoveResult {
+  explanation: MoveExplanation;
+  analysis: MoveAnalysis;
+}
+
 export async function generateMoveExplanation(
-  engine: EngineManager,
+  engine: SearchEnginePort,
   node: MoveNode,
   signal?: AbortSignal
 ): Promise<MoveExplanation> {
@@ -158,6 +253,43 @@ export async function generateMoveExplanation(
     throw new Error('Engine could not compute best line for this position.');
   }
 
+  const bestMoveUci = bestLine.pv[0] || beforeRes.bestmove;
+  const bestMoveSan = uciToSan(node.fenBefore, bestMoveUci);
+
+  // Recalculate played move under comparable search conditions at explainDepth
+  let playedLine = bestLine;
+  if (node.uci !== bestMoveUci) {
+    const playedRes = await engine.searchFixed(node.fenBefore, {
+      depth: explainDepth,
+      multiPv: 1,
+      searchMoves: [node.uci],
+      signal,
+    });
+    if (playedRes.lines[0]) {
+      playedLine = playedRes.lines[0];
+    }
+  }
+
+  // Update node.analysis BEFORE building explanation so score, best move, classification,
+  // and displayed variations reflect the exact same explainDepth calculation
+  node.analysis = buildMoveAnalysis({
+    depth: explainDepth,
+    provisional: explainDepth < SUFFICIENT_DEPTH,
+    fenBefore: node.fenBefore,
+    fenAfter: node.fenAfter,
+    mover: node.turn,
+    playedUci: node.uci,
+    bestMoveUci,
+    bestMoveSan,
+    bestEvalWhite: bestLine.eval,
+    playedEvalWhite: playedLine.eval,
+    bestWdlMover: bestLine.wdl,
+    playedWdlMover: playedLine.wdl,
+    secondBestWdlMover: beforeRes.lines[1]?.wdl,
+    bestPvUci: bestLine.pv,
+    bestPvSan: bestLine.sanPv,
+  });
+
   // Check if fenAfter is already terminal (mate or stalemate)
   const setupAfter = parseFen(node.fenAfter);
   let refutationLine = null;
@@ -171,35 +303,6 @@ export async function generateMoveExplanation(
       });
       refutationLine = afterRes.lines[0] ?? null;
     }
-  }
-
-  // Also ensure node.analysis exists if user clicked Explain right after shallow analysis
-  if (!node.analysis) {
-    const playedRes = await engine.searchFixed(node.fenBefore, {
-      depth: explainDepth,
-      multiPv: 1,
-      searchMoves: [node.uci],
-      signal,
-    });
-    const playedLine = playedRes.lines[0];
-    const bestMoveUci = bestLine.pv[0] || beforeRes.bestmove;
-    node.analysis = buildMoveAnalysis({
-      depth: explainDepth,
-      provisional: false,
-      fenBefore: node.fenBefore,
-      fenAfter: node.fenAfter,
-      mover: node.turn,
-      playedUci: node.uci,
-      bestMoveUci,
-      bestMoveSan: uciToSan(node.fenBefore, bestMoveUci),
-      bestEvalWhite: bestLine.eval,
-      playedEvalWhite: playedLine?.eval ?? bestLine.eval,
-      bestWdlMover: bestLine.wdl,
-      playedWdlMover: playedLine?.wdl,
-      secondBestWdlMover: beforeRes.lines[1]?.wdl,
-      bestPvUci: bestLine.pv,
-      bestPvSan: bestLine.sanPv,
-    });
   }
 
   const explanation = buildEngineGroundedExplanation({

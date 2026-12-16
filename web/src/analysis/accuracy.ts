@@ -280,10 +280,14 @@ export function computeGameAccuracySummary(
   let blackCount = 0;
   let anyProvisional = false;
   let analyzedMoves = 0;
+  let completedAtTargetDepth = 0;
 
   for (const node of mainline) {
     if (!node.analysis) continue;
     analyzedMoves++;
+    if (node.analysis.depth >= targetDepth) {
+      completedAtTargetDepth++;
+    }
     if (node.analysis.provisional) anyProvisional = true;
     counts[node.turn][node.analysis.classification]++;
     if (node.turn === 'white') {
@@ -307,6 +311,7 @@ export function computeGameAccuracySummary(
     black,
     provisional: analyzedMoves < mainline.length || anyProvisional,
     analyzedMoves,
+    completedAtTargetDepth,
     totalMoves: mainline.length,
     targetDepth,
     counts,

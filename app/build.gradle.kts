@@ -142,3 +142,48 @@ dependencies {
   // "ksp"(libs.androidx.room.compiler)
   // "ksp"(libs.moshi.kotlin.codegen)
 }
+
+val bundledWasmFile = layout.projectDirectory.file("src/main/assets/www/engine/stockfish-19-single.wasm")
+val bundledJsFile = layout.projectDirectory.file("src/main/assets/www/engine/stockfish-19-single.js")
+
+tasks.register("verifyBundledStockfishWasm") {
+  val wasmInput = bundledWasmFile.asFile
+  val jsInput = bundledJsFile.asFile
+  inputs.file(wasmInput)
+  inputs.file(jsInput)
+  doLast {
+    if (!jsInput.exists() || jsInput.length() < 1000L) {
+      throw GradleException("Missing or invalid Stockfish worker JS at: ${jsInput.absolutePath}")
+    }
+    if (!wasmInput.exists()) {
+      throw GradleException(
+        "Missing required Stockfish WASM binary at: ${wasmInput.absolutePath}. Run 'npm run build' in web/ first."
+      )
+    }
+    val expectedSize = 99169054L
+    if (wasmInput.length() != expectedSize) {
+      throw GradleException(
+        "Invalid Stockfish WASM size at ${wasmInput.absolutePath}: expected $expectedSize bytes, got ${wasmInput.length()} bytes."
+      )
+    }
+    val header = ByteArray(4)
+    wasmInput.inputStream().use { input ->
+      val read = input.read(header)
+      if (read != 4 ||
+        header[0] != 0x00.toByte() ||
+        header[1] != 0x61.toByte() ||
+        header[2] != 0x73.toByte() ||
+        header[3] != 0x6d.toByte()
+      ) {
+        throw GradleException(
+          "Invalid WebAssembly magic bytes in ${wasmInput.absolutePath}: expected 00 61 73 6d."
+        )
+      }
+    }
+  }
+}
+
+tasks.named("preBuild") {
+  dependsOn("verifyBundledStockfishWasm")
+}
+

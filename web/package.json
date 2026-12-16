@@ -5,8 +5,10 @@
   "license": "GPL-3.0-or-later",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "prepare:engine": "node scripts/prepare-engine.mjs",
+    "verify:dist": "node scripts/prepare-engine.mjs --verify-dist",
+    "dev": "npm run prepare:engine && vite",
+    "build": "npm run prepare:engine && tsc --noEmit && vite build && npm run verify:dist",
     "test": "node --experimental-strip-types --test tests/*.test.ts"
   },
   "dependencies": {

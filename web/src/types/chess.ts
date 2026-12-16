@@ -123,6 +123,7 @@ export interface GameAccuracySummary {
   black: number;
   provisional: boolean;
   analyzedMoves: number;
+  completedAtTargetDepth: number;
   totalMoves: number;
   targetDepth: number;
   counts: Record<Side, Record<MoveClassification, number>>;

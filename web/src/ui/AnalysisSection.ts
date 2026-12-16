@@ -9,10 +9,12 @@ import {
 } from '../engine/uciParser.ts';
 import {
   classificationLabel,
+  computeGameAccuracySummary,
   isQuestionableClassification,
 } from '../analysis/accuracy.ts';
 import {
   generateMoveExplanation,
+  getAnalysisButtonState,
   runProgressiveFullGameAnalysis,
 } from '../analysis/gameAnalyzer.ts';
 import {
@@ -22,6 +24,7 @@ import {
   findPathToNode,
   getMainlineNodes,
   importPgnText,
+  recalcSummaryMetadata,
 } from '../analysis/pgnService.ts';
 import {
   deleteGameFromDb,
@@ -199,7 +202,10 @@ export class AnalysisSection {
     this.root.querySelector('#nav-flip')?.addEventListener('click', () => this.board.flip());
 
     this.infiniteBtn.addEventListener('click', () => void this.toggleInfiniteAnalysis());
-    this.fullAnalyzeBtn.addEventListener('click', () => void this.toggleFullGameAnalysis(14));
+    this.fullAnalyzeBtn.addEventListener('click', () => {
+      const state = getAnalysisButtonState(this.currentGame, this.fullAnalysisProgress.running);
+      void this.toggleFullGameAnalysis(state.primaryTargetDepth);
+    });
     this.deepenBtn.addEventListener('click', () => void this.toggleFullGameAnalysis(18));
 
     this.tabButtons.forEach((btn) => {
@@ -568,6 +574,7 @@ export class AnalysisSection {
       this.fullAnalysisAbort = null;
       this.fullAnalysisProgress.running = false;
       await this.engine.stopActiveSearch();
+      await saveGameToDb(this.currentGame);
       this.updateActionButtons();
       this.renderActiveTab();
       return;
@@ -585,7 +592,7 @@ export class AnalysisSection {
       running: true,
       ply: this.currentGame.analysisCompletedPlies,
       total,
-      depth: 10,
+      depth: targetDepth >= 18 ? 18 : 10,
     };
     this.updateActionButtons();
 
@@ -629,28 +636,10 @@ export class AnalysisSection {
     this.infiniteBtn.textContent = this.infiniteActive ? 'Stop Infinite' : 'Infinite';
     this.infiniteBtn.classList.toggle('active-stop', this.infiniteActive);
 
-    if (this.fullAnalysisProgress.running) {
-      this.fullAnalyzeBtn.textContent = 'Pause Analysis';
-      this.fullAnalyzeBtn.classList.add('active-stop');
-      this.deepenBtn.classList.add('hidden');
-    } else {
-      const done = this.currentGame?.analysisCompletedPlies ?? 0;
-      const total = this.currentGame?.totalMainlinePlies ?? 0;
-      const target = this.currentGame?.analysisTargetDepth ?? 0;
-      if (done > 0 && done < total) {
-        this.fullAnalyzeBtn.textContent = `Resume (${done}/${total})`;
-      } else if (done >= total && total > 0 && target >= 14) {
-        this.fullAnalyzeBtn.textContent = `Analyzed d${target}`;
-      } else {
-        this.fullAnalyzeBtn.textContent = 'Analyze Game';
-      }
-      this.fullAnalyzeBtn.classList.remove('active-stop');
-      if (done >= total && total > 0 && target >= 14 && target < 18) {
-        this.deepenBtn.classList.remove('hidden');
-      } else {
-        this.deepenBtn.classList.add('hidden');
-      }
-    }
+    const state = getAnalysisButtonState(this.currentGame, this.fullAnalysisProgress.running);
+    this.fullAnalyzeBtn.textContent = state.primaryLabel;
+    this.fullAnalyzeBtn.classList.toggle('active-stop', this.fullAnalysisProgress.running);
+    this.deepenBtn.classList.toggle('hidden', !state.showDeepen);
   }
 
   private renderHeader(): void {
@@ -880,6 +869,12 @@ export class AnalysisSection {
       this.renderActiveTab();
       try {
         await generateMoveExplanation(this.engine, node);
+        const mainline = getMainlineNodes(this.currentGame.rootChildren);
+        const target = this.currentGame.analysisTargetDepth || node.analysis?.depth || 15;
+        this.currentGame = recalcSummaryMetadata(
+          this.currentGame,
+          computeGameAccuracySummary(mainline, target)
+        );
         await saveGameToDb(this.currentGame);
       } catch (err) {
         this.statusNotice = err instanceof Error ? err.message : 'Explanation failed';

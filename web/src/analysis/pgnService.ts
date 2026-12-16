@@ -242,7 +242,7 @@ export function recalcSummaryMetadata(game: StoredGame, summary: GameAccuracySum
   return {
     ...game,
     accuracySummary: summary,
-    analysisCompletedPlies: summary.analyzedMoves,
+    analysisCompletedPlies: summary.completedAtTargetDepth,
     analysisTargetDepth: summary.targetDepth,
     updatedAt: Date.now(),
   };

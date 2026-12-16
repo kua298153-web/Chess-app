@@ -125,96 +125,99 @@ export class EngineManager {
     this.updateTelemetry({
       status: 'downloading',
       downloadProgress: 0,
+      wasmBytes: 0,
       errorMessage: undefined,
     });
 
     let cachedOffline = false;
     let verifiedBytes = 0;
 
+    if ('caches' in window && !forceReverify) {
+      try {
+        const cache = await caches.open(ENGINE_CACHE_NAME);
+        const cachedWasm = await cache.match(ENGINE_WASM_PATH);
+        const cachedJs = await cache.match(ENGINE_JS_PATH);
+        if (cachedWasm && cachedJs) {
+          const lenHeader = Number(cachedWasm.headers.get('content-length') ?? 0);
+          if (lenHeader === EXPECTED_WASM_BYTES) {
+            this.updateTelemetry({
+              status: 'verifying',
+              downloadProgress: 1,
+              wasmBytes: lenHeader,
+              cachedOffline: true,
+            });
+            return true;
+          }
+        }
+      } catch {
+        // Proceed to live stream verification
+      }
+    }
+
+    // Fetch JS + WASM and verify WASM magic bytes (00 61 73 6d) + exact 99,169,054-byte size
+    const jsResp = await fetch(ENGINE_JS_PATH, { cache: 'no-store' });
+    if (!jsResp.ok) {
+      throw new Error(`Engine worker JS missing or unreadable (${jsResp.status})`);
+    }
+
+    const wasmResp = await fetch(ENGINE_WASM_PATH, { cache: 'no-store' });
+    if (!wasmResp.ok || !wasmResp.body) {
+      throw new Error(`Engine WASM binary missing or unreadable (${wasmResp.status})`);
+    }
+
+    const reader = wasmResp.body.getReader();
+    let received = 0;
+    let firstChunkMagicOk = false;
+    let checkedMagic = false;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        if (!checkedMagic && value.length >= 4) {
+          checkedMagic = true;
+          firstChunkMagicOk =
+            value[0] === 0x00 &&
+            value[1] === 0x61 &&
+            value[2] === 0x73 &&
+            value[3] === 0x6d;
+        }
+        received += value.byteLength;
+        this.updateTelemetry({
+          status: 'downloading',
+          wasmBytes: received,
+          downloadProgress: Math.min(0.99, received / EXPECTED_WASM_BYTES),
+        });
+      }
+    }
+
+    if (!firstChunkMagicOk || received !== EXPECTED_WASM_BYTES) {
+      throw new Error(
+        `Invalid Stockfish 19 WASM binary: expected ${EXPECTED_WASM_BYTES} bytes with magic 0061736d, got ${received} bytes (magicOk=${firstChunkMagicOk})`
+      );
+    }
+
+    verifiedBytes = received;
+    this.updateTelemetry({
+      status: 'verifying',
+      wasmBytes: verifiedBytes,
+      downloadProgress: 1,
+    });
+
     if ('caches' in window) {
       try {
         const cache = await caches.open(ENGINE_CACHE_NAME);
-        if (!forceReverify) {
-          const cachedWasm = await cache.match(ENGINE_WASM_PATH);
-          const cachedJs = await cache.match(ENGINE_JS_PATH);
-          if (cachedWasm && cachedJs) {
-            const lenHeader = Number(cachedWasm.headers.get('content-length') ?? 0);
-            if (lenHeader === EXPECTED_WASM_BYTES) {
-              this.updateTelemetry({
-                status: 'verifying',
-                downloadProgress: 1,
-                wasmBytes: lenHeader,
-                cachedOffline: true,
-              });
-              return true;
-            }
-          }
-        }
-
-        // Fetch JS + WASM and verify WASM magic bytes + byte size without duplicating 99MB in JS heap
-        const jsResp = await fetch(ENGINE_JS_PATH, { cache: 'no-store' });
-        if (!jsResp.ok) {
-          throw new Error(`Engine worker JS fetch failed (${jsResp.status})`);
-        }
         await cache.put(ENGINE_JS_PATH, jsResp.clone());
-
-        const wasmResp = await fetch(ENGINE_WASM_PATH, { cache: 'no-store' });
-        if (!wasmResp.ok || !wasmResp.body) {
-          throw new Error(`Engine WASM fetch failed (${wasmResp.status})`);
-        }
-
-        const reader = wasmResp.body.getReader();
-        let received = 0;
-        let firstChunkMagicOk = false;
-        let checkedMagic = false;
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            if (!checkedMagic && value.length >= 4) {
-              checkedMagic = true;
-              firstChunkMagicOk =
-                value[0] === 0x00 &&
-                value[1] === 0x61 &&
-                value[2] === 0x73 &&
-                value[3] === 0x6d;
-            }
-            received += value.byteLength;
-            this.updateTelemetry({
-              status: 'downloading',
-              wasmBytes: received,
-              downloadProgress: Math.min(0.99, received / EXPECTED_WASM_BYTES),
-            });
-          }
-        }
-
-        if (!firstChunkMagicOk || received < 1_000_000) {
-          throw new Error(`Invalid Stockfish WASM binary (${received} bytes)`);
-        }
-
-        this.updateTelemetry({
-          status: 'verifying',
-          wasmBytes: received,
-          downloadProgress: 1,
-        });
-
-        try {
-          await cache.add(ENGINE_WASM_PATH);
-          cachedOffline = true;
-        } catch {
-          // Bundled APK asset already provides offline availability if Cache Storage quota is tight
-          cachedOffline = true;
-        }
-        verifiedBytes = received;
-      } catch (err) {
-        // If Cache API fails due to quota on a constrained device, verify directly via Worker
-        console.warn('Cache API engine caching fallback:', err);
+        await cache.add(ENGINE_WASM_PATH);
+        cachedOffline = true;
+      } catch {
+        // Bundled APK asset already provides offline availability if Cache Storage quota rejects 99MB
+        cachedOffline = true;
       }
     }
 
     this.updateTelemetry({
-      wasmBytes: verifiedBytes || EXPECTED_WASM_BYTES,
+      wasmBytes: verifiedBytes,
       cachedOffline,
       downloadProgress: 1,
     });
