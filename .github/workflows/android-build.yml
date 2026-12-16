@@ -1,0 +1,134 @@
+name: Android Debug APK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & Verify Ashlok Chess APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ -d "$SDK_ROOT/cmdline-tools" ]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+            if [ -n "$SDKMANAGER" ]; then
+              yes | "$SDKMANAGER" --licenses > /dev/null || true
+            fi
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Build web assets and bundle Stockfish
+        working-directory: web
+        run: npm run build
+
+      - name: Run web and bundled engine tests
+        working-directory: web
+        run: npm test
+
+      - name: Verify bundled Stockfish JS/WASM assets
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const expectedSize = 99169054;
+            const dirs = ["web/public/engine", "app/src/main/assets/www/engine"];
+            const hashes = [];
+            for (const dir of dirs) {
+              const jsPath = `${dir}/stockfish-19-single.js`;
+              const wasmPath = `${dir}/stockfish-19-single.wasm`;
+              const jsStat = fs.statSync(jsPath);
+              const wasmStat = fs.statSync(wasmPath);
+              if (jsStat.size < 1000) throw new Error(`Invalid JS size at ${jsPath}: ${jsStat.size}`);
+              if (wasmStat.size !== expectedSize) throw new Error(`Invalid WASM size at ${wasmPath}: ${wasmStat.size}`);
+              const buf = fs.readFileSync(wasmPath);
+              if (buf.subarray(0, 4).toString("hex") !== "0061736d") {
+                throw new Error(`Invalid WASM magic at ${wasmPath}`);
+              }
+              hashes.push(crypto.createHash("sha256").update(buf).digest("hex"));
+              console.log(`Verified ${jsPath} (${jsStat.size} bytes) & ${wasmPath} (${wasmStat.size} bytes)`);
+            }
+            if (hashes[0] !== hashes[1]) throw new Error("WASM checksum mismatch between web/public and Android assets");
+            if (!fs.existsSync("app/src/main/assets/www/index.html")) throw new Error("Missing app/src/main/assets/www/index.html");
+          '
+
+      - name: Generate debug keystore
+        run: |
+          rm -f debug.keystore
+          keytool -genkeypair -v \
+            -keystore debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Build Debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK contains Stockfish JS and WASM
+        run: |
+          python3 -c '
+          import pathlib, zipfile
+          apk = pathlib.Path("app/build/outputs/apk/debug/app-debug.apk")
+          assert apk.is_file(), f"Missing APK at {apk}"
+          with zipfile.ZipFile(apk) as zf:
+              names = set(zf.namelist())
+              for required in (
+                  "assets/www/index.html",
+                  "assets/www/engine/stockfish-19-single.js",
+                  "assets/www/engine/stockfish-19-single.wasm",
+              ):
+                  assert required in names, f"Missing {required} in APK"
+              js_info = zf.getinfo("assets/www/engine/stockfish-19-single.js")
+              wasm_info = zf.getinfo("assets/www/engine/stockfish-19-single.wasm")
+              assert js_info.file_size > 1000, f"Unexpected JS size: {js_info.file_size}"
+              assert wasm_info.file_size == 99169054, f"Unexpected WASM size: {wasm_info.file_size}"
+              assert wasm_info.compress_type == zipfile.ZIP_STORED, f"WASM should be stored uncompressed, got {wasm_info.compress_type}"
+              with zf.open(wasm_info) as f:
+                  magic = f.read(4)
+              assert magic == b"\x00asm", f"Invalid WASM magic inside APK: {magic!r}"
+          print(f"Verified APK ({apk.stat().st_size} bytes) with Stockfish 19.0.2 JS + WASM.")
+          '
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ashlok-chess-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30

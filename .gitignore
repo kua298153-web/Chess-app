@@ -17,3 +17,7 @@ local.properties
 .env
 debug.keystore
 .android-preview/
+.build-outputs/
+web/node_modules/
+web/public/engine/
+app/src/main/assets/www/
