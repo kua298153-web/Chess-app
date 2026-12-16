@@ -95,11 +95,19 @@ private fun interceptBundledAsset(
       } else {
         null
       }
-    val headers =
-      mapOf(
-        "Cache-Control" to "public, max-age=31536000",
-        "Cross-Origin-Resource-Policy" to "same-origin",
-      )
+    val headers = mutableMapOf(
+      "Cache-Control" to "public, max-age=31536000",
+      "Cross-Origin-Resource-Policy" to "same-origin",
+    )
+    try {
+      context.assets.openFd(assetPath).use { fd ->
+        if (fd.length >= 0) {
+          headers["Content-Length"] = fd.length.toString()
+        }
+      }
+    } catch (_: IOException) {
+      // Compressed assets do not support openFd; omit Content-Length
+    }
     WebResourceResponse(mime, encoding, 200, "OK", headers, stream)
   } catch (_: IOException) {
     null
@@ -123,14 +131,18 @@ fun AshlokChessHost(onFinishActivity: () -> Unit) {
     }
 
   DisposableEffect(context) {
-    val swController = ServiceWorkerController.getInstance()
-    swController.setServiceWorkerClient(
-      object : ServiceWorkerClient() {
-        override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
-          return interceptBundledAsset(context, request)
+    try {
+      val swController = ServiceWorkerController.getInstance()
+      swController.setServiceWorkerClient(
+        object : ServiceWorkerClient() {
+          override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+            return interceptBundledAsset(context, request)
+          }
         }
-      }
-    )
+      )
+    } catch (_: Throwable) {
+      // Fallback safely if device WebView disables ServiceWorkerController
+    }
     onDispose {
       pendingFileCallback?.onReceiveValue(null)
       pendingFileCallback = null

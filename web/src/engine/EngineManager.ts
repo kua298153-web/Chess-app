@@ -151,7 +151,7 @@ export class EngineManager {
           }
         }
 
-        // Fetch JS + WASM with streaming progress & verify WASM magic bytes + exact byte size
+        // Fetch JS + WASM and verify WASM magic bytes + byte size without duplicating 99MB in JS heap
         const jsResp = await fetch(ENGINE_JS_PATH, { cache: 'no-store' });
         if (!jsResp.ok) {
           throw new Error(`Engine worker JS fetch failed (${jsResp.status})`);
@@ -164,22 +164,22 @@ export class EngineManager {
         }
 
         const reader = wasmResp.body.getReader();
-        const chunks: Uint8Array[] = [];
         let received = 0;
         let firstChunkMagicOk = false;
+        let checkedMagic = false;
 
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           if (value) {
-            if (chunks.length === 0 && value.length >= 4) {
+            if (!checkedMagic && value.length >= 4) {
+              checkedMagic = true;
               firstChunkMagicOk =
                 value[0] === 0x00 &&
                 value[1] === 0x61 &&
                 value[2] === 0x73 &&
                 value[3] === 0x6d;
             }
-            chunks.push(value);
             received += value.byteLength;
             this.updateTelemetry({
               status: 'downloading',
@@ -199,22 +199,16 @@ export class EngineManager {
           downloadProgress: 1,
         });
 
-        const merged = new Uint8Array(received);
-        let offset = 0;
-        for (const chunk of chunks) {
-          merged.set(chunk, offset);
-          offset += chunk.byteLength;
+        try {
+          await cache.add(ENGINE_WASM_PATH);
+          cachedOffline = true;
+        } catch {
+          // Bundled APK asset already provides offline availability if Cache Storage quota is tight
+          cachedOffline = true;
         }
-
-        const cacheHeaders = new Headers({
-          'Content-Type': 'application/wasm',
-          'Content-Length': String(received),
-        });
-        await cache.put(ENGINE_WASM_PATH, new Response(merged, { status: 200, headers: cacheHeaders }));
         verifiedBytes = received;
-        cachedOffline = true;
       } catch (err) {
-        // If Cache API fails due to quota on a constrained device, verify directly via HEAD/Worker
+        // If Cache API fails due to quota on a constrained device, verify directly via Worker
         console.warn('Cache API engine caching fallback:', err);
       }
     }
