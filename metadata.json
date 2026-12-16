@@ -1,0 +1,6 @@
+{
+  "name": "Ashlok Chess",
+  "description": "Personal offline-first chess analysis and Stockfish 19 play app with Ashlok Accuracy scoring and tactical explanations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

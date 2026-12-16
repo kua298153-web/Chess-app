@@ -1,0 +1,159 @@
+export type Side = 'white' | 'black';
+
+export type MoveClassification =
+  | 'brilliant'
+  | 'best'
+  | 'excellent'
+  | 'good'
+  | 'inaccuracy'
+  | 'mistake'
+  | 'blunder'
+  | 'missed_win';
+
+export interface WdlTriple {
+  /** Permille 0..1000 */
+  win: number;
+  /** Permille 0..1000 */
+  draw: number;
+  /** Permille 0..1000 */
+  loss: number;
+}
+
+export interface EngineEval {
+  type: 'cp' | 'mate';
+  /** Normalized to White's perspective (+ = White better, - = Black better) */
+  value: number;
+}
+
+export interface EngineLine {
+  multipv: number;
+  depth: number;
+  seldepth: number;
+  nodes: number;
+  nps: number;
+  timeMs: number;
+  /** Normalized to White's perspective */
+  eval: EngineEval;
+  /** Raw WDL from side-to-move's perspective as reported by Stockfish UCI_ShowWDL */
+  wdl?: WdlTriple;
+  pv: string[];
+  sanPv: string[];
+}
+
+export type EngineStatus =
+  | 'uninitialized'
+  | 'downloading'
+  | 'verifying'
+  | 'ready'
+  | 'analyzing'
+  | 'thinking'
+  | 'error';
+
+export interface EngineTelemetry {
+  status: EngineStatus;
+  engineName: string;
+  wasmBytes: number;
+  expectedWasmBytes: number;
+  cachedOffline: boolean;
+  downloadProgress: number; // 0..1
+  depth: number;
+  seldepth: number;
+  nodes: number;
+  nps: number;
+  lines: EngineLine[];
+  errorMessage?: string;
+}
+
+export interface MoveExplanation {
+  depth: number;
+  bestMoveSan: string;
+  bestMoveUci: string;
+  playedMoveSan: string;
+  playedMoveUci: string;
+  whatWentWrong: string[];
+  opponentRefutationUci: string[];
+  opponentRefutationSan: string[];
+  bestLineUci: string[];
+  bestLineSan: string[];
+  refutationSummary: string;
+  bestLineSummary: string;
+  startFenBefore: string;
+  startFenAfter: string;
+}
+
+export interface MoveAnalysis {
+  depth: number;
+  provisional: boolean;
+  bestMoveUci: string;
+  bestMoveSan: string;
+  bestEvalWhite: EngineEval;
+  playedEvalWhite: EngineEval;
+  bestWdlMover: WdlTriple;
+  playedWdlMover: WdlTriple;
+  expectedBest: number;
+  expectedPlayed: number;
+  expectedLoss: number;
+  accuracy: number;
+  classification: MoveClassification;
+  centipawnLoss: number;
+  bestPvUci: string[];
+  bestPvSan: string[];
+  explanation?: MoveExplanation;
+}
+
+export interface MoveNode {
+  id: string;
+  ply: number;
+  san: string;
+  uci: string;
+  fenBefore: string;
+  fenAfter: string;
+  turn: Side;
+  moveNumber: number;
+  comments: string[];
+  nags: number[];
+  children: MoveNode[];
+  parentId: string | null;
+  analysis?: MoveAnalysis;
+}
+
+export interface GameAccuracySummary {
+  overall: number;
+  white: number;
+  black: number;
+  provisional: boolean;
+  analyzedMoves: number;
+  totalMoves: number;
+  targetDepth: number;
+  counts: Record<Side, Record<MoveClassification, number>>;
+}
+
+export interface StoredGame {
+  id: string;
+  title: string;
+  white: string;
+  black: string;
+  event: string;
+  date: string;
+  result: string;
+  pgn: string;
+  initialFen: string;
+  rootChildren: MoveNode[];
+  analysisTargetDepth: number;
+  analysisCompletedPlies: number;
+  totalMainlinePlies: number;
+  accuracySummary?: GameAccuracySummary;
+  updatedAt: number;
+}
+
+export interface PlayGameRecord {
+  id: string;
+  playerColor: Side;
+  fen: string;
+  initialFen: string;
+  movesUci: string[];
+  movesSan: string[];
+  status: 'active' | 'white_win' | 'black_win' | 'draw';
+  reason: string;
+  updatedAt: number;
+}

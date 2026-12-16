@@ -1,0 +1,1192 @@
+import { Chess } from 'chessops/chess';
+import { INITIAL_FEN, makeFen, parseFen } from 'chessops/fen';
+import { makeSanAndPlay } from 'chessops/san';
+import { parseUci } from 'chessops/util';
+import type { EngineManager } from '../engine/EngineManager.ts';
+import {
+  evalToWhiteBarPercent,
+  formatEvalShort,
+} from '../engine/uciParser.ts';
+import {
+  classificationLabel,
+  isQuestionableClassification,
+} from '../analysis/accuracy.ts';
+import {
+  generateMoveExplanation,
+  runProgressiveFullGameAnalysis,
+} from '../analysis/gameAnalyzer.ts';
+import {
+  createSampleMasterGame,
+  exportGameToPgn,
+  findNodeById,
+  findPathToNode,
+  getMainlineNodes,
+  importPgnText,
+} from '../analysis/pgnService.ts';
+import {
+  deleteGameFromDb,
+  loadAllGamesFromDb,
+  saveGameToDb,
+} from '../storage/db.ts';
+import type {
+  EngineLine,
+  EngineTelemetry,
+  MoveClassification,
+  MoveExplanation,
+  MoveNode,
+  Side,
+  StoredGame,
+} from '../types/chess.ts';
+import { BoardView, type BoardArrow, type BoardMoveEvent } from './BoardView.ts';
+import { renderAccuracyGraph, renderEvaluationGraph } from './GraphsView.ts';
+
+type SubTab = 'moves' | 'accuracy' | 'pgn';
+
+interface ReplaySession {
+  title: string;
+  startFen: string;
+  movesUci: string[];
+  movesSan: string[];
+  stepIndex: number; // 0 = startFen, 1..movesUci.length
+  fens: string[];
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+function formatCompactCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+function badgeSymbol(c: MoveClassification): string {
+  switch (c) {
+    case 'brilliant':
+      return '!!';
+    case 'best':
+      return '★';
+    case 'excellent':
+      return '!';
+    case 'good':
+      return '✓';
+    case 'inaccuracy':
+      return '?!';
+    case 'mistake':
+      return '?';
+    case 'blunder':
+      return '??';
+    case 'missed_win':
+      return '⊗';
+  }
+}
+
+export class AnalysisSection {
+  private root: HTMLElement;
+  private engine: EngineManager;
+  private board!: BoardView;
+
+  private currentGame!: StoredGame;
+  private savedGames: StoredGame[] = [];
+  private activeNodeId: string | null = null;
+  private activeTab: SubTab = 'moves';
+
+  private infiniteActive = false;
+  private infiniteLines: EngineLine[] = [];
+  private fullAnalysisAbort: AbortController | null = null;
+  private fullAnalysisProgress: {
+    running: boolean;
+    ply: number;
+    total: number;
+    depth: number;
+  } = { running: false, ply: 0, total: 0, depth: 0 };
+
+  private replaySession: ReplaySession | null = null;
+  private explainingNodeId: string | null = null;
+  private statusNotice = '';
+
+  // DOM refs
+  private evalFillEl!: HTMLElement;
+  private evalTextEl!: HTMLElement;
+  private engineMetaEl!: HTMLElement;
+  private linesEl!: HTMLElement;
+  private infiniteBtn!: HTMLButtonElement;
+  private fullAnalyzeBtn!: HTMLButtonElement;
+  private deepenBtn!: HTMLButtonElement;
+  private tabContentEl!: HTMLElement;
+  private tabButtons!: NodeListOf<HTMLButtonElement>;
+  private replayBannerEl!: HTMLElement;
+
+  constructor(root: HTMLElement, engine: EngineManager) {
+    this.root = root;
+    this.engine = engine;
+    this.renderShell();
+    void this.initData();
+  }
+
+  private renderShell(): void {
+    this.root.innerHTML = `
+      <div class="analysis-layout">
+        <div class="board-column">
+          <div class="board-stage">
+            <div class="eval-bar" aria-label="Engine evaluation bar">
+              <div class="eval-bar-white" id="analysis-eval-fill" style="height: 50%"></div>
+              <span class="eval-bar-score" id="analysis-eval-score">0.00</span>
+            </div>
+            <div class="board-frame" id="analysis-board-container"></div>
+          </div>
+
+          <div class="replay-banner hidden" id="analysis-replay-banner"></div>
+
+          <div class="board-controls">
+            <button type="button" class="ctrl-btn" id="nav-start" aria-label="Go to start">|&lt;</button>
+            <button type="button" class="ctrl-btn" id="nav-prev" aria-label="Previous move">&lt;</button>
+            <button type="button" class="ctrl-btn" id="nav-next" aria-label="Next move">&gt;</button>
+            <button type="button" class="ctrl-btn" id="nav-end" aria-label="Go to end">&gt;|</button>
+            <button type="button" class="ctrl-btn" id="nav-flip" aria-label="Flip board">Flip</button>
+          </div>
+
+          <div class="engine-strip">
+            <div class="engine-strip-top">
+              <div class="engine-telemetry" id="analysis-engine-meta">Stockfish 19 · Ready</div>
+              <div class="engine-actions">
+                <button type="button" class="pill-btn accent" id="btn-infinite-toggle">Infinite</button>
+                <button type="button" class="pill-btn gold" id="btn-full-analyze">Analyze Game</button>
+                <button type="button" class="pill-btn ghost hidden" id="btn-deepen-analyze">d18</button>
+              </div>
+            </div>
+            <div class="engine-lines" id="analysis-engine-lines"></div>
+          </div>
+        </div>
+
+        <div class="inspector-column">
+          <div class="game-header-bar" id="analysis-game-header"></div>
+
+          <div class="subtabs" role="tablist">
+            <button type="button" class="subtab active" data-tab="moves" role="tab">Moves</button>
+            <button type="button" class="subtab" data-tab="accuracy" role="tab">Accuracy &amp; Graphs</button>
+            <button type="button" class="subtab" data-tab="pgn" role="tab">Import / Games</button>
+          </div>
+
+          <div class="subtab-body" id="analysis-tab-content"></div>
+        </div>
+      </div>
+    `;
+
+    const boardContainer = this.root.querySelector<HTMLElement>('#analysis-board-container')!;
+    this.board = new BoardView(boardContainer, (ev) => this.handleBoardMove(ev));
+
+    this.evalFillEl = this.root.querySelector('#analysis-eval-fill')!;
+    this.evalTextEl = this.root.querySelector('#analysis-eval-score')!;
+    this.engineMetaEl = this.root.querySelector('#analysis-engine-meta')!;
+    this.linesEl = this.root.querySelector('#analysis-engine-lines')!;
+    this.infiniteBtn = this.root.querySelector('#btn-infinite-toggle')!;
+    this.fullAnalyzeBtn = this.root.querySelector('#btn-full-analyze')!;
+    this.deepenBtn = this.root.querySelector('#btn-deepen-analyze')!;
+    this.tabContentEl = this.root.querySelector('#analysis-tab-content')!;
+    this.tabButtons = this.root.querySelectorAll('.subtab');
+    this.replayBannerEl = this.root.querySelector('#analysis-replay-banner')!;
+
+    this.root.querySelector('#nav-start')?.addEventListener('click', () => this.goToStart());
+    this.root.querySelector('#nav-prev')?.addEventListener('click', () => this.goPrev());
+    this.root.querySelector('#nav-next')?.addEventListener('click', () => this.goNext());
+    this.root.querySelector('#nav-end')?.addEventListener('click', () => this.goToEnd());
+    this.root.querySelector('#nav-flip')?.addEventListener('click', () => this.board.flip());
+
+    this.infiniteBtn.addEventListener('click', () => void this.toggleInfiniteAnalysis());
+    this.fullAnalyzeBtn.addEventListener('click', () => void this.toggleFullGameAnalysis(14));
+    this.deepenBtn.addEventListener('click', () => void this.toggleFullGameAnalysis(18));
+
+    this.tabButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.activeTab = btn.dataset.tab as SubTab;
+        this.tabButtons.forEach((b) => b.classList.toggle('active', b === btn));
+        this.renderActiveTab();
+      });
+    });
+
+    this.engine.subscribe((t) => this.onEngineTelemetry(t));
+  }
+
+  private async initData(): Promise<void> {
+    this.savedGames = await loadAllGamesFromDb();
+    if (this.savedGames.length > 0) {
+      this.currentGame = this.savedGames[0];
+    } else {
+      this.currentGame = createSampleMasterGame();
+      await saveGameToDb(this.currentGame);
+      this.savedGames = [this.currentGame];
+    }
+    this.activeNodeId = null;
+    this.syncUiAfterPositionChange();
+  }
+
+  async loadExternalGame(game: StoredGame): Promise<void> {
+    await this.stopAllAnalysis();
+    this.currentGame = game;
+    await saveGameToDb(game);
+    this.savedGames = await loadAllGamesFromDb();
+    this.activeNodeId = null;
+    this.replaySession = null;
+    this.activeTab = 'moves';
+    this.tabButtons.forEach((b) => b.classList.toggle('active', b.dataset.tab === 'moves'));
+    this.syncUiAfterPositionChange();
+  }
+
+  async onSectionDeactivated(): Promise<void> {
+    await this.stopAllAnalysis();
+  }
+
+  onSectionActivated(): void {
+    this.board.redraw();
+  }
+
+  private async stopAllAnalysis(): Promise<void> {
+    this.infiniteActive = false;
+    if (this.fullAnalysisAbort) {
+      this.fullAnalysisAbort.abort();
+      this.fullAnalysisAbort = null;
+    }
+    this.fullAnalysisProgress.running = false;
+    await this.engine.stopActiveSearch();
+    this.updateActionButtons();
+  }
+
+  private getActivePositionFen(): string {
+    if (this.replaySession) {
+      return this.replaySession.fens[this.replaySession.stepIndex] ?? this.replaySession.startFen;
+    }
+    const node = findNodeById(this.currentGame.rootChildren, this.activeNodeId);
+    return node ? node.fenAfter : this.currentGame.initialFen;
+  }
+
+  private getActiveLastMoveUci(): string | undefined {
+    if (this.replaySession) {
+      const idx = this.replaySession.stepIndex;
+      return idx > 0 ? this.replaySession.movesUci[idx - 1] : undefined;
+    }
+    const node = findNodeById(this.currentGame.rootChildren, this.activeNodeId);
+    return node?.uci;
+  }
+
+  private handleBoardMove(ev: BoardMoveEvent): void {
+    // Exit replay if user plays manually on the board
+    this.replaySession = null;
+
+    const parentNode = findNodeById(this.currentGame.rootChildren, this.activeNodeId);
+    const siblingList = parentNode ? parentNode.children : this.currentGame.rootChildren;
+
+    // If this move already exists in children, jump to it!
+    const existing = siblingList.find((c) => c.uci === ev.uci);
+    if (existing) {
+      this.activeNodeId = existing.id;
+      this.syncUiAfterPositionChange();
+      return;
+    }
+
+    const setup = parseFen(ev.fenBefore);
+    let turn: Side = 'white';
+    let fullmoves = 1;
+    if (setup.isOk) {
+      turn = setup.value.turn;
+      fullmoves = setup.value.fullmoves;
+    }
+
+    const newNode: MoveNode = {
+      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      ply: (parentNode?.ply ?? 0) + 1,
+      san: ev.san,
+      uci: ev.uci,
+      fenBefore: ev.fenBefore,
+      fenAfter: ev.fenAfter,
+      turn,
+      moveNumber: fullmoves,
+      comments: [],
+      nags: [],
+      children: [],
+      parentId: parentNode?.id ?? null,
+    };
+
+    siblingList.push(newNode);
+    this.currentGame.totalMainlinePlies = getMainlineNodes(this.currentGame.rootChildren).length;
+    this.currentGame.updatedAt = Date.now();
+    this.activeNodeId = newNode.id;
+    void saveGameToDb(this.currentGame);
+    this.syncUiAfterPositionChange();
+  }
+
+  private goToStart(): void {
+    if (this.replaySession) {
+      this.replaySession.stepIndex = 0;
+      this.syncBoardAndBanner();
+      return;
+    }
+    this.activeNodeId = null;
+    this.syncUiAfterPositionChange();
+  }
+
+  private goPrev(): void {
+    if (this.replaySession) {
+      this.replaySession.stepIndex = Math.max(0, this.replaySession.stepIndex - 1);
+      this.syncBoardAndBanner();
+      return;
+    }
+    const node = findNodeById(this.currentGame.rootChildren, this.activeNodeId);
+    this.activeNodeId = node?.parentId ?? null;
+    this.syncUiAfterPositionChange();
+  }
+
+  private goNext(): void {
+    if (this.replaySession) {
+      this.replaySession.stepIndex = Math.min(
+        this.replaySession.fens.length - 1,
+        this.replaySession.stepIndex + 1
+      );
+      this.syncBoardAndBanner();
+      return;
+    }
+    const node = findNodeById(this.currentGame.rootChildren, this.activeNodeId);
+    const next = node ? node.children[0] : this.currentGame.rootChildren[0];
+    if (next) {
+      this.activeNodeId = next.id;
+      this.syncUiAfterPositionChange();
+    }
+  }
+
+  private goToEnd(): void {
+    if (this.replaySession) {
+      this.replaySession.stepIndex = this.replaySession.fens.length - 1;
+      this.syncBoardAndBanner();
+      return;
+    }
+    let current = findNodeById(this.currentGame.rootChildren, this.activeNodeId);
+    if (!current) current = this.currentGame.rootChildren[0] ?? null;
+    while (current && current.children[0]) {
+      current = current.children[0];
+    }
+    if (current) {
+      this.activeNodeId = current.id;
+      this.syncUiAfterPositionChange();
+    }
+  }
+
+  private selectNode(nodeId: string | null): void {
+    this.replaySession = null;
+    this.activeNodeId = nodeId;
+    this.syncUiAfterPositionChange();
+  }
+
+  private syncUiAfterPositionChange(): void {
+    this.syncBoardAndBanner();
+    this.renderHeader();
+    this.renderActiveTab();
+    this.updateActionButtons();
+
+    if (this.infiniteActive) {
+      void this.engine.startInfiniteAnalysis(this.getActivePositionFen(), 3, (lines) => {
+        this.infiniteLines = lines;
+        this.drawEvalAndLines(lines);
+      });
+    } else {
+      const activeNode = findNodeById(this.currentGame.rootChildren, this.activeNodeId);
+      if (activeNode?.analysis) {
+        const fakeLine: EngineLine = {
+          multipv: 1,
+          depth: activeNode.analysis.depth,
+          seldepth: activeNode.analysis.depth,
+          nodes: 0,
+          nps: 0,
+          timeMs: 0,
+          eval: activeNode.analysis.playedEvalWhite,
+          wdl: activeNode.analysis.playedWdlMover,
+          pv: activeNode.analysis.bestPvUci,
+          sanPv: activeNode.analysis.bestPvSan,
+        };
+        this.drawEvalAndLines([fakeLine]);
+      } else {
+        this.drawEvalAndLines([]);
+      }
+    }
+  }
+
+  private syncBoardAndBanner(): void {
+    const fen = this.getActivePositionFen();
+    const lastMoveUci = this.getActiveLastMoveUci();
+    const arrows: BoardArrow[] = [];
+
+    if (!this.replaySession) {
+      if (this.infiniteActive && this.infiniteLines[0]?.pv[0]) {
+        const uci = this.infiniteLines[0].pv[0];
+        if (uci.length >= 4) {
+          arrows.push({ from: uci.slice(0, 2), to: uci.slice(2, 4), brush: 'green' });
+        }
+      } else {
+        const node = findNodeById(this.currentGame.rootChildren, this.activeNodeId);
+        if (node?.analysis && isQuestionableClassification(node.analysis.classification)) {
+          const bestUci = node.analysis.bestMoveUci;
+          if (bestUci.length >= 4) {
+            arrows.push({ from: bestUci.slice(0, 2), to: bestUci.slice(2, 4), brush: 'green' });
+          }
+          const refUci = node.analysis.explanation?.opponentRefutationUci[0];
+          if (refUci && refUci.length >= 4) {
+            arrows.push({ from: refUci.slice(0, 2), to: refUci.slice(2, 4), brush: 'red' });
+          }
+        }
+      }
+    }
+
+    this.board.setPosition({
+      fen,
+      lastMoveUci,
+      interactiveColor: this.replaySession ? 'none' : 'both',
+      arrows,
+    });
+
+    if (this.replaySession) {
+      const s = this.replaySession;
+      this.replayBannerEl.classList.remove('hidden');
+      this.replayBannerEl.innerHTML = `
+        <div class="replay-info">
+          <strong>${escapeHtml(s.title)}</strong>
+          <span>Step ${s.stepIndex}/${s.movesSan.length} ${
+            s.stepIndex > 0 ? `· ${escapeHtml(s.movesSan[s.stepIndex - 1])}` : '· Start'
+          }</span>
+        </div>
+        <button type="button" class="pill-btn ghost" id="btn-exit-replay">Exit Replay</button>
+      `;
+      this.replayBannerEl
+        .querySelector('#btn-exit-replay')
+        ?.addEventListener('click', () => {
+          this.replaySession = null;
+          this.syncUiAfterPositionChange();
+        });
+    } else {
+      this.replayBannerEl.classList.add('hidden');
+      this.replayBannerEl.innerHTML = '';
+    }
+  }
+
+  private drawEvalAndLines(lines: EngineLine[]): void {
+    const top = lines[0];
+    if (top) {
+      const pct = evalToWhiteBarPercent(top.eval);
+      this.evalFillEl.style.height = `${pct}%`;
+      this.evalTextEl.textContent = formatEvalShort(top.eval);
+    } else {
+      this.evalFillEl.style.height = '50%';
+      this.evalTextEl.textContent = '0.00';
+    }
+
+    if (lines.length === 0) {
+      this.linesEl.innerHTML = `<div class="engine-line-placeholder">Tap <strong>Infinite</strong> for unlimited position search or <strong>Analyze Game</strong> for full-game scoring.</div>`;
+      return;
+    }
+
+    this.linesEl.innerHTML = lines
+      .slice(0, 3)
+      .map((line) => {
+        const wdl = line.wdl;
+        const wdlStr = wdl
+          ? `W${Math.round(wdl.win / 10)}% D${Math.round(wdl.draw / 10)}% L${Math.round(wdl.loss / 10)}%`
+          : '';
+        return `
+          <div class="engine-line-row">
+            <span class="line-score ${line.eval.value >= 0 ? 'pos' : 'neg'}">${escapeHtml(
+              formatEvalShort(line.eval)
+            )}</span>
+            <span class="line-depth">d${line.depth}</span>
+            <span class="line-pv">${escapeHtml(line.sanPv.join(' '))}</span>
+            ${wdlStr ? `<span class="line-wdl">${wdlStr}</span>` : ''}
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  private onEngineTelemetry(t: EngineTelemetry): void {
+    if (this.fullAnalysisProgress.running) {
+      const p = this.fullAnalysisProgress;
+      this.engineMetaEl.textContent = `Full Analysis d${p.depth} · Move ${p.ply}/${p.total} · ${formatCompactCount(
+        t.nps
+      )} nps`;
+      return;
+    }
+
+    if (t.status === 'analyzing') {
+      this.engineMetaEl.textContent = `Infinite · d${t.depth}/${t.seldepth} · ${formatCompactCount(
+        t.nodes
+      )} nodes · ${formatCompactCount(t.nps)} nps`;
+      if (this.infiniteActive) {
+        this.infiniteLines = t.lines;
+        this.drawEvalAndLines(t.lines);
+        this.syncBoardAndBanner();
+      }
+    } else if (t.status === 'downloading') {
+      const pct = Math.round(t.downloadProgress * 100);
+      this.engineMetaEl.textContent = `Loading Stockfish 19 WASM… ${pct}%`;
+    } else if (t.status === 'verifying') {
+      this.engineMetaEl.textContent = 'Verifying Stockfish 19 binary…';
+    } else if (t.status === 'error') {
+      this.engineMetaEl.textContent = `Engine error: ${t.errorMessage ?? 'unknown'}`;
+    } else {
+      this.engineMetaEl.textContent = `${t.engineName} · Ready${
+        t.cachedOffline ? ' · Offline Verified' : ''
+      }`;
+    }
+  }
+
+  private async toggleInfiniteAnalysis(): Promise<void> {
+    if (this.infiniteActive) {
+      this.infiniteActive = false;
+      await this.engine.stopActiveSearch();
+      this.updateActionButtons();
+      return;
+    }
+
+    if (this.fullAnalysisAbort) {
+      this.fullAnalysisAbort.abort();
+      this.fullAnalysisAbort = null;
+      this.fullAnalysisProgress.running = false;
+    }
+
+    this.infiniteActive = true;
+    this.updateActionButtons();
+    await this.engine.startInfiniteAnalysis(this.getActivePositionFen(), 3, (lines) => {
+      this.infiniteLines = lines;
+      this.drawEvalAndLines(lines);
+    });
+  }
+
+  private async toggleFullGameAnalysis(targetDepth: number): Promise<void> {
+    if (this.fullAnalysisProgress.running) {
+      this.fullAnalysisAbort?.abort();
+      this.fullAnalysisAbort = null;
+      this.fullAnalysisProgress.running = false;
+      await this.engine.stopActiveSearch();
+      this.updateActionButtons();
+      this.renderActiveTab();
+      return;
+    }
+
+    if (this.infiniteActive) {
+      this.infiniteActive = false;
+      await this.engine.stopActiveSearch();
+    }
+
+    const abort = new AbortController();
+    this.fullAnalysisAbort = abort;
+    const total = getMainlineNodes(this.currentGame.rootChildren).length;
+    this.fullAnalysisProgress = {
+      running: true,
+      ply: this.currentGame.analysisCompletedPlies,
+      total,
+      depth: 10,
+    };
+    this.updateActionButtons();
+
+    await runProgressiveFullGameAnalysis(
+      this.engine,
+      this.currentGame,
+      targetDepth,
+      abort.signal,
+      {
+        onProgress: (updated, ply, totalPlies, passDepth) => {
+          this.currentGame = updated;
+          this.fullAnalysisProgress = {
+            running: true,
+            ply,
+            total: totalPlies,
+            depth: passDepth,
+          };
+          this.renderHeader();
+          this.renderActiveTab();
+        },
+        onComplete: async (updated) => {
+          this.currentGame = updated;
+          this.fullAnalysisAbort = null;
+          this.fullAnalysisProgress.running = false;
+          this.savedGames = await loadAllGamesFromDb();
+          this.updateActionButtons();
+          this.syncUiAfterPositionChange();
+        },
+        onError: (err) => {
+          this.fullAnalysisAbort = null;
+          this.fullAnalysisProgress.running = false;
+          this.statusNotice = `Analysis paused: ${err.message}`;
+          this.updateActionButtons();
+          this.renderActiveTab();
+        },
+      }
+    );
+  }
+
+  private updateActionButtons(): void {
+    this.infiniteBtn.textContent = this.infiniteActive ? 'Stop Infinite' : 'Infinite';
+    this.infiniteBtn.classList.toggle('active-stop', this.infiniteActive);
+
+    if (this.fullAnalysisProgress.running) {
+      this.fullAnalyzeBtn.textContent = 'Pause Analysis';
+      this.fullAnalyzeBtn.classList.add('active-stop');
+      this.deepenBtn.classList.add('hidden');
+    } else {
+      const done = this.currentGame?.analysisCompletedPlies ?? 0;
+      const total = this.currentGame?.totalMainlinePlies ?? 0;
+      const target = this.currentGame?.analysisTargetDepth ?? 0;
+      if (done > 0 && done < total) {
+        this.fullAnalyzeBtn.textContent = `Resume (${done}/${total})`;
+      } else if (done >= total && total > 0 && target >= 14) {
+        this.fullAnalyzeBtn.textContent = `Analyzed d${target}`;
+      } else {
+        this.fullAnalyzeBtn.textContent = 'Analyze Game';
+      }
+      this.fullAnalyzeBtn.classList.remove('active-stop');
+      if (done >= total && total > 0 && target >= 14 && target < 18) {
+        this.deepenBtn.classList.remove('hidden');
+      } else {
+        this.deepenBtn.classList.add('hidden');
+      }
+    }
+  }
+
+  private renderHeader(): void {
+    const el = this.root.querySelector('#analysis-game-header');
+    if (!el || !this.currentGame) return;
+    const summary = this.currentGame.accuracySummary;
+    const accChip = summary
+      ? `<span class="acc-chip ${summary.provisional ? 'provisional' : 'final'}">
+           Ashlok ${summary.overall.toFixed(1)}%${summary.provisional ? ' · Provisional' : ''}
+         </span>`
+      : `<span class="acc-chip muted">Unanalyzed</span>`;
+
+    el.innerHTML = `
+      <div class="game-title-wrap">
+        <div class="game-title">${escapeHtml(this.currentGame.white)} vs ${escapeHtml(
+          this.currentGame.black
+        )}</div>
+        <div class="game-subtitle">${escapeHtml(this.currentGame.event)} · ${escapeHtml(
+          this.currentGame.result
+        )}</div>
+      </div>
+      ${accChip}
+    `;
+  }
+
+  private renderActiveTab(): void {
+    if (!this.currentGame) return;
+    if (this.activeTab === 'moves') {
+      this.renderMovesTab();
+    } else if (this.activeTab === 'accuracy') {
+      this.renderAccuracyTab();
+    } else {
+      this.renderPgnTab();
+    }
+  }
+
+  private renderMovesTab(): void {
+    const activeNode = findNodeById(this.currentGame.rootChildren, this.activeNodeId);
+    const activePathIds = new Set(
+      this.activeNodeId ? findPathToNode(this.currentGame.rootChildren, this.activeNodeId).map((n) => n.id) : []
+    );
+
+    const renderBranchHtml = (nodes: MoveNode[], isVariation = false): string => {
+      if (nodes.length === 0) return '';
+      const parts: string[] = [];
+      let cur: MoveNode | undefined = nodes[0];
+      let forceNumber = true;
+
+      while (cur) {
+        const isActive = cur.id === this.activeNodeId;
+        const inPath = activePathIds.has(cur.id);
+        const cls = cur.analysis?.classification;
+        const showNum = cur.turn === 'white' || forceNumber;
+        const numPrefix = showNum
+          ? `<span class="mv-num">${cur.moveNumber}${cur.turn === 'white' ? '.' : '...'}</span>`
+          : '';
+        const badge = cls
+          ? `<span class="mv-badge cls-${cls}" title="${classificationLabel(cls)}">${badgeSymbol(cls)}</span>`
+          : '';
+
+        parts.push(`
+          <button type="button" class="mv-chip ${isActive ? 'active' : inPath ? 'in-path' : ''} ${
+            cls ? `cls-border-${cls}` : ''
+          }" data-node-id="${cur.id}">
+            ${numPrefix}<span class="mv-san">${escapeHtml(cur.san)}</span>${badge}
+          </button>
+        `);
+
+        // Render sibling variations branching off before continuing mainline
+        const parentSiblings = cur.parentId
+          ? findNodeById(this.currentGame.rootChildren, cur.parentId)?.children ?? []
+          : this.currentGame.rootChildren;
+
+        // If cur is the first child of its parent, render any alternative siblings right after cur
+        if (parentSiblings[0]?.id === cur.id && parentSiblings.length > 1) {
+          for (let v = 1; v < parentSiblings.length; v++) {
+            parts.push(
+              `<div class="variation-block">(${renderBranchHtml([parentSiblings[v]], true)})</div>`
+            );
+            forceNumber = true;
+          }
+        } else {
+          forceNumber = false;
+        }
+
+        cur = cur.children[0];
+      }
+
+      return isVariation ? parts.join(' ') : parts.join('');
+    };
+
+    const moveDetailCard = this.renderSelectedMoveCard(activeNode);
+
+    this.tabContentEl.innerHTML = `
+      ${moveDetailCard}
+      <div class="moves-tree-card">
+        <div class="section-label">Move Tree &amp; Variations</div>
+        <div class="moves-grid">
+          ${
+            this.currentGame.rootChildren.length > 0
+              ? renderBranchHtml(this.currentGame.rootChildren)
+              : '<div class="empty-hint">Play moves on the board or import a PGN to begin.</div>'
+          }
+        </div>
+      </div>
+    `;
+
+    this.tabContentEl.querySelectorAll<HTMLButtonElement>('.mv-chip').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.selectNode(btn.dataset.nodeId ?? null);
+      });
+    });
+
+    this.bindMoveCardActions(activeNode);
+  }
+
+  private renderSelectedMoveCard(node: MoveNode | null): string {
+    if (!node) {
+      return `
+        <div class="move-detail-card">
+          <div class="detail-row">
+            <span>Starting Position</span>
+            <span class="muted">${this.currentGame.totalMainlinePlies} mainline plies</span>
+          </div>
+        </div>
+      `;
+    }
+
+    const a = node.analysis;
+    if (!a) {
+      return `
+        <div class="move-detail-card">
+          <div class="detail-header">
+            <div>
+              <strong>${node.moveNumber}${node.turn === 'white' ? '.' : '...'} ${escapeHtml(node.san)}</strong>
+              <span class="muted"> · Not yet analyzed</span>
+            </div>
+            <button type="button" class="pill-btn accent" id="btn-explain-this-move">
+              ${this.explainingNodeId === node.id ? 'Calculating…' : 'Analyze Move'}
+            </button>
+          </div>
+        </div>
+      `;
+    }
+
+    const questionable = isQuestionableClassification(a.classification);
+    const exp = a.explanation;
+
+    return `
+      <div class="move-detail-card cls-card-${a.classification}">
+        <div class="detail-header">
+          <div class="detail-title-group">
+            <span class="cls-pill cls-${a.classification}">${classificationLabel(a.classification)}</span>
+            <strong>${node.moveNumber}${node.turn === 'white' ? '.' : '...'} ${escapeHtml(node.san)}</strong>
+            ${a.provisional ? '<span class="prov-tag">Provisional</span>' : ''}
+          </div>
+          <div class="detail-metrics">
+            <span>Acc <strong>${a.accuracy.toFixed(1)}%</strong></span>
+            <span>Loss <strong>${(a.expectedLoss * 100).toFixed(1)}%</strong> (${a.centipawnLoss} cp)</span>
+          </div>
+        </div>
+
+        <div class="detail-subrow">
+          <span>Best: <strong>${escapeHtml(a.bestMoveSan)}</strong> (${formatEvalShort(a.bestEvalWhite)})</span>
+          <span>Played: (${formatEvalShort(a.playedEvalWhite)}) · Depth ${a.depth}</span>
+        </div>
+
+        ${
+          questionable
+            ? `<div class="explain-action-row">
+                <button type="button" class="explain-btn" id="btn-explain-this-move" ${
+                  this.explainingNodeId === node.id ? 'disabled' : ''
+                }>
+                  ${
+                    this.explainingNodeId === node.id
+                      ? 'Running Stockfish 19 Calculation…'
+                      : exp
+                        ? 'Refresh Engine Explanation'
+                        : 'Explain This Move'
+                  }
+                </button>
+              </div>`
+            : ''
+        }
+
+        ${exp ? this.renderExplanationPanel(exp) : ''}
+      </div>
+    `;
+  }
+
+  private renderExplanationPanel(exp: MoveExplanation): string {
+    return `
+      <div class="explanation-box">
+        <div class="exp-heading">Stockfish 19 Tactical Breakdown (Depth ${exp.depth})</div>
+        <ul class="exp-bullets">
+          ${exp.whatWentWrong.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}
+        </ul>
+        <div class="exp-line">
+          <div class="exp-line-text">${escapeHtml(exp.refutationSummary)}</div>
+          ${
+            exp.opponentRefutationUci.length > 0
+              ? `<button type="button" class="pill-btn danger-outline" id="btn-replay-refutation">
+                   Replay Opponent Threat
+                 </button>`
+              : ''
+          }
+        </div>
+        <div class="exp-line">
+          <div class="exp-line-text">${escapeHtml(exp.bestLineSummary)}</div>
+          ${
+            exp.bestLineUci.length > 0
+              ? `<button type="button" class="pill-btn accent" id="btn-replay-best">
+                   Replay Best Line (${escapeHtml(exp.bestMoveSan)})
+                 </button>`
+              : ''
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  private bindMoveCardActions(node: MoveNode | null): void {
+    if (!node) return;
+
+    this.tabContentEl.querySelector('#btn-explain-this-move')?.addEventListener('click', async () => {
+      this.explainingNodeId = node.id;
+      this.renderActiveTab();
+      try {
+        await generateMoveExplanation(this.engine, node);
+        await saveGameToDb(this.currentGame);
+      } catch (err) {
+        this.statusNotice = err instanceof Error ? err.message : 'Explanation failed';
+      } finally {
+        this.explainingNodeId = null;
+        this.syncUiAfterPositionChange();
+      }
+    });
+
+    this.tabContentEl.querySelector('#btn-replay-refutation')?.addEventListener('click', () => {
+      const exp = node.analysis?.explanation;
+      if (!exp) return;
+      this.startReplaySession(
+        `Opponent Threat after ${node.san}`,
+        exp.startFenAfter,
+        exp.opponentRefutationUci,
+        exp.opponentRefutationSan
+      );
+    });
+
+    this.tabContentEl.querySelector('#btn-replay-best')?.addEventListener('click', () => {
+      const exp = node.analysis?.explanation;
+      if (!exp) return;
+      this.startReplaySession(
+        `Best Line instead of ${node.san}`,
+        exp.startFenBefore,
+        exp.bestLineUci,
+        exp.bestLineSan
+      );
+    });
+  }
+
+  private startReplaySession(
+    title: string,
+    startFen: string,
+    movesUci: string[],
+    movesSan: string[]
+  ): void {
+    const fens: string[] = [startFen];
+    const setup = parseFen(startFen);
+    if (setup.isOk) {
+      const posRes = Chess.fromSetup(setup.value);
+      if (posRes.isOk) {
+        const pos = posRes.value;
+        for (const uci of movesUci) {
+          const m = parseUci(uci);
+          if (!m || !pos.isLegal(m)) break;
+          makeSanAndPlay(pos, m);
+          fens.push(makeFen(pos.toSetup()));
+        }
+      }
+    }
+
+    this.replaySession = {
+      title,
+      startFen,
+      movesUci,
+      movesSan,
+      stepIndex: Math.min(1, fens.length - 1),
+      fens,
+    };
+    this.syncBoardAndBanner();
+  }
+
+  private renderAccuracyTab(): void {
+    const mainline = getMainlineNodes(this.currentGame.rootChildren);
+    const summary = this.currentGame.accuracySummary;
+    const classes: MoveClassification[] = [
+      'brilliant',
+      'best',
+      'excellent',
+      'good',
+      'inaccuracy',
+      'mistake',
+      'blunder',
+      'missed_win',
+    ];
+
+    this.tabContentEl.innerHTML = `
+      <div class="accuracy-card">
+        <div class="acc-header-row">
+          <div>
+            <div class="section-label">ASHLOK ACCURACY SCORE</div>
+            <div class="acc-subtitle">
+              100 × (1 − expected-score loss) via Stockfish WDL (win + 0.5 × draw).
+              ${
+                summary?.provisional
+                  ? '<span class="prov-tag">Preliminary · Provisional until d14 complete</span>'
+                  : summary
+                    ? `<span class="final-tag">Verified at Depth ${summary.targetDepth}</span>`
+                    : ''
+              }
+            </div>
+          </div>
+        </div>
+
+        <div class="acc-score-grid">
+          <div class="acc-stat overall">
+            <span class="acc-stat-label">Overall</span>
+            <span class="acc-stat-val">${summary ? `${summary.overall.toFixed(1)}%` : '—'}</span>
+          </div>
+          <div class="acc-stat white">
+            <span class="acc-stat-label">White</span>
+            <span class="acc-stat-val">${summary ? `${summary.white.toFixed(1)}%` : '—'}</span>
+          </div>
+          <div class="acc-stat black">
+            <span class="acc-stat-label">Black</span>
+            <span class="acc-stat-val">${summary ? `${summary.black.toFixed(1)}%` : '—'}</span>
+          </div>
+        </div>
+
+        ${
+          summary
+            ? `<div class="cls-table">
+                <div class="cls-table-row header">
+                  <span>Class</span><span>White</span><span>Black</span>
+                </div>
+                ${classes
+                  .map(
+                    (c) => `
+                  <div class="cls-table-row">
+                    <span><i class="dot cls-${c}"></i>${classificationLabel(c)}</span>
+                    <span>${summary.counts.white[c]}</span>
+                    <span>${summary.counts.black[c]}</span>
+                  </div>`
+                  )
+                  .join('')}
+              </div>`
+            : `<div class="empty-hint">Tap <strong>Analyze Game</strong> above to compute Ashlok Accuracy &amp; classifications.</div>`
+        }
+      </div>
+
+      <div class="graph-card">
+        <div class="section-label">Evaluation Graph (Tap any point to jump)</div>
+        <div id="eval-graph-host"></div>
+      </div>
+
+      <div class="graph-card">
+        <div class="section-label">Accuracy Graph Throughout Game</div>
+        <div id="accuracy-graph-host"></div>
+      </div>
+    `;
+
+    const evalHost = this.tabContentEl.querySelector<HTMLElement>('#eval-graph-host')!;
+    const accHost = this.tabContentEl.querySelector<HTMLElement>('#accuracy-graph-host')!;
+
+    renderEvaluationGraph(evalHost, mainline, this.activeNodeId, (id) => {
+      this.activeTab = 'moves';
+      this.tabButtons.forEach((b) => b.classList.toggle('active', b.dataset.tab === 'moves'));
+      this.selectNode(id);
+    });
+
+    renderAccuracyGraph(accHost, mainline, this.activeNodeId, (id) => {
+      this.activeTab = 'moves';
+      this.tabButtons.forEach((b) => b.classList.toggle('active', b.dataset.tab === 'moves'));
+      this.selectNode(id);
+    });
+  }
+
+  private renderPgnTab(): void {
+    this.tabContentEl.innerHTML = `
+      <div class="pgn-panel">
+        <div class="section-label">Import PGN File or Paste PGN Text</div>
+        ${this.statusNotice ? `<div class="notice-bar">${escapeHtml(this.statusNotice)}</div>` : ''}
+        <div class="pgn-actions-row">
+          <label class="pill-btn accent file-label">
+            Import .pgn File
+            <input type="file" id="pgn-file-input" accept=".pgn,.txt,text/plain,*/*" hidden />
+          </label>
+          <button type="button" class="pill-btn ghost" id="btn-new-board">Empty Board</button>
+          <button type="button" class="pill-btn ghost" id="btn-export-pgn">Copy Analyzed PGN</button>
+        </div>
+
+        <textarea
+          id="pgn-paste-input"
+          class="pgn-textarea"
+          rows="5"
+          placeholder="Paste PGN text here (single or multi-game PGN supported)..."
+        ></textarea>
+        <div class="pgn-actions-row">
+          <button type="button" class="pill-btn gold" id="btn-import-pasted-pgn">Load Pasted PGN</button>
+        </div>
+
+        <div class="section-label" style="margin-top: 14px;">Saved Offline Games (${this.savedGames.length})</div>
+        <div class="saved-games-list">
+          ${this.savedGames
+            .map((g) => {
+              const isCurrent = g.id === this.currentGame.id;
+              const acc = g.accuracySummary ? `${g.accuracySummary.overall.toFixed(1)}%` : 'Unanalyzed';
+              return `
+                <div class="saved-game-item ${isCurrent ? 'current' : ''}">
+                  <div class="saved-game-meta" data-load-id="${g.id}">
+                    <div class="saved-game-title">${escapeHtml(g.title)}</div>
+                    <div class="saved-game-sub">
+                      ${escapeHtml(g.date)} · ${g.totalMainlinePlies} plies · ${g.analysisCompletedPlies}/${g.totalMainlinePlies} analyzed · ${acc}
+                    </div>
+                  </div>
+                  <div class="saved-game-btns">
+                    <button type="button" class="pill-btn ghost" data-load-id="${g.id}">Open</button>
+                    <button type="button" class="pill-btn danger-outline" data-delete-id="${g.id}">Del</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      </div>
+    `;
+
+    const fileInput = this.tabContentEl.querySelector<HTMLInputElement>('#pgn-file-input');
+    fileInput?.addEventListener('change', async () => {
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      await this.handlePgnImport(text);
+    });
+
+    this.tabContentEl.querySelector('#btn-import-pasted-pgn')?.addEventListener('click', async () => {
+      const textarea = this.tabContentEl.querySelector<HTMLTextAreaElement>('#pgn-paste-input');
+      if (!textarea?.value.trim()) {
+        this.statusNotice = 'Paste PGN text first.';
+        this.renderActiveTab();
+        return;
+      }
+      await this.handlePgnImport(textarea.value);
+    });
+
+    this.tabContentEl.querySelector('#btn-new-board')?.addEventListener('click', async () => {
+      const blank: StoredGame = {
+        id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        title: 'Analysis Board',
+        white: 'White',
+        black: 'Black',
+        event: 'Free Analysis',
+        date: new Date().toISOString().slice(0, 10),
+        result: '*',
+        pgn: '*',
+        initialFen: INITIAL_FEN,
+        rootChildren: [],
+        analysisTargetDepth: 0,
+        analysisCompletedPlies: 0,
+        totalMainlinePlies: 0,
+        updatedAt: Date.now(),
+      };
+      await this.loadExternalGame(blank);
+    });
+
+    this.tabContentEl.querySelector('#btn-export-pgn')?.addEventListener('click', async () => {
+      const pgn = exportGameToPgn(this.currentGame);
+      try {
+        await navigator.clipboard.writeText(pgn);
+        this.statusNotice = 'Analyzed PGN copied to clipboard.';
+      } catch {
+        const textarea = this.tabContentEl.querySelector<HTMLTextAreaElement>('#pgn-paste-input');
+        if (textarea) textarea.value = pgn;
+        this.statusNotice = 'PGN placed in text box below.';
+      }
+      this.renderActiveTab();
+    });
+
+    this.tabContentEl.querySelectorAll<HTMLElement>('[data-load-id]').forEach((el) => {
+      el.addEventListener('click', async () => {
+        const id = el.dataset.loadId;
+        const found = this.savedGames.find((g) => g.id === id);
+        if (found) {
+          await this.loadExternalGame(found);
+        }
+      });
+    });
+
+    this.tabContentEl.querySelectorAll<HTMLButtonElement>('[data-delete-id]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.deleteId;
+        if (!id) return;
+        await deleteGameFromDb(id);
+        this.savedGames = await loadAllGamesFromDb();
+        if (this.savedGames.length === 0) {
+          const sample = createSampleMasterGame();
+          await saveGameToDb(sample);
+          this.savedGames = [sample];
+        }
+        if (this.currentGame.id === id) {
+          this.currentGame = this.savedGames[0];
+          this.activeNodeId = null;
+        }
+        this.syncUiAfterPositionChange();
+      });
+    });
+  }
+
+  private async handlePgnImport(rawPgn: string): Promise<void> {
+    try {
+      const games = importPgnText(rawPgn);
+      if (games.length === 0) {
+        this.statusNotice = 'No valid chess games found in PGN.';
+        this.renderActiveTab();
+        return;
+      }
+      for (const g of games) {
+        await saveGameToDb(g);
+      }
+      this.statusNotice =
+        games.length > 1 ? `Imported ${games.length} games offline.` : 'Game imported.';
+      await this.loadExternalGame(games[0]);
+    } catch (err) {
+      this.statusNotice = `PGN parse error: ${err instanceof Error ? err.message : 'invalid PGN'}`;
+      this.renderActiveTab();
+    }
+  }
+}
