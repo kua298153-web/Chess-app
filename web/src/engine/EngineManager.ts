@@ -19,6 +19,9 @@ export interface FixedSearchOptions {
   movetime?: number;
   multiPv?: number;
   searchMoves?: string[];
+  skillLevel?: number;
+  limitStrength?: boolean;
+  elo?: number;
   signal?: AbortSignal;
 }
 
@@ -532,9 +535,15 @@ export class EngineManager {
           }
         };
 
+        const skillLevel = options.skillLevel ?? 20;
+        const limitStrength = options.limitStrength ?? false;
+
         this.rawMessageListeners.add(handler);
-        this.postCommand('setoption name Skill Level value 20');
-        this.postCommand('setoption name UCI_LimitStrength value false');
+        this.postCommand(`setoption name Skill Level value ${skillLevel}`);
+        this.postCommand(`setoption name UCI_LimitStrength value ${limitStrength ? 'true' : 'false'}`);
+        if (limitStrength && options.elo !== undefined) {
+          this.postCommand(`setoption name UCI_Elo value ${options.elo}`);
+        }
         this.postCommand('setoption name UCI_ShowWDL value true');
         this.postCommand(`setoption name MultiPV value ${multiPv}`);
         this.postCommand(`position fen ${fen}`);
@@ -561,20 +570,35 @@ export class EngineManager {
 
   /**
    * Play Engine mode:
-   * - Uses the exact same Stockfish 19 engine instance
-   * - Skill Level 20, UCI_LimitStrength false, MultiPV 1
-   * - Fixed thinking budget (no difficulty selector or fake mistakes)
+   * Uses the exact same Stockfish 19 WASM engine as Analysis.
+   * Defaults to Skill Level 20 with UCI_LimitStrength disabled.
    */
   async requestEngineMove(
     fen: string,
-    thinkingBudgetMs = 1200,
-    signal?: AbortSignal
+    thinkingBudgetOrConfig:
+      | number
+      | {
+          movetimeMs?: number;
+          skillLevel?: number;
+          limitStrength?: boolean;
+          elo?: number;
+          signal?: AbortSignal;
+        } = 1200,
+    signalArg?: AbortSignal
   ): Promise<FixedSearchResult> {
+    const config =
+      typeof thinkingBudgetOrConfig === 'number'
+        ? { movetimeMs: thinkingBudgetOrConfig, signal: signalArg }
+        : thinkingBudgetOrConfig;
+
     this.updateTelemetry({ status: 'thinking' });
     const res = await this.searchFixed(fen, {
-      movetime: thinkingBudgetMs,
+      movetime: config.movetimeMs ?? 1200,
       multiPv: 1,
-      signal,
+      skillLevel: config.skillLevel ?? 20,
+      limitStrength: config.limitStrength ?? false,
+      elo: config.elo,
+      signal: config.signal ?? signalArg,
     });
     return res;
   }

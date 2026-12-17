@@ -1,0 +1,200 @@
+/* ==========================================================================
+   ASHLOK CHESS — Custom Board Themes & Chessnut SVG Piece Theme
+   Chessnut pieces: Copyright 2015 Alexis Luengas (Apache License 2.0)
+   ========================================================================== */
+
+/* ---------- 1. Board Theme: Ivory & Walnut (Default) ---------- */
+.board-theme-ivory_walnut .cg-wrap cg-board {
+  background-color: #f4efe2;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 2' shape-rendering='crispEdges'%3E%3Crect width='2' height='2' fill='%23F4EFE2'/%3E%3Crect x='1' y='0' width='1' height='1' fill='%238C5A3C'/%3E%3Crect x='0' y='1' width='1' height='1' fill='%238C5A3C'/%3E%3C/svg%3E");
+  background-size: 25% 25%;
+}
+
+.board-theme-ivory_walnut .cg-wrap.orientation-white .ranks :nth-child(odd),
+.board-theme-ivory_walnut .cg-wrap.orientation-white .files :nth-child(even),
+.board-theme-ivory_walnut .cg-wrap.orientation-black .ranks :nth-child(even),
+.board-theme-ivory_walnut .cg-wrap.orientation-black .files :nth-child(odd) {
+  color: #6b4129;
+  font-weight: 700;
+}
+
+.board-theme-ivory_walnut .cg-wrap.orientation-white .ranks :nth-child(even),
+.board-theme-ivory_walnut .cg-wrap.orientation-white .files :nth-child(odd),
+.board-theme-ivory_walnut .cg-wrap.orientation-black .ranks :nth-child(odd),
+.board-theme-ivory_walnut .cg-wrap.orientation-black .files :nth-child(even) {
+  color: #f6f1e4;
+  font-weight: 700;
+}
+
+/* ---------- 2. Board Theme: Tournament Wood ---------- */
+.board-theme-classic_wood .cg-wrap cg-board {
+  background-color: #f0d9b5;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 2' shape-rendering='crispEdges'%3E%3Crect width='2' height='2' fill='%23F0D9B5'/%3E%3Crect x='1' y='0' width='1' height='1' fill='%23B58863'/%3E%3Crect x='0' y='1' width='1' height='1' fill='%23B58863'/%3E%3C/svg%3E");
+  background-size: 25% 25%;
+}
+
+.board-theme-classic_wood .cg-wrap.orientation-white .ranks :nth-child(odd),
+.board-theme-classic_wood .cg-wrap.orientation-white .files :nth-child(even),
+.board-theme-classic_wood .cg-wrap.orientation-black .ranks :nth-child(even),
+.board-theme-classic_wood .cg-wrap.orientation-black .files :nth-child(odd) {
+  color: #8c6239;
+  font-weight: 700;
+}
+
+.board-theme-classic_wood .cg-wrap.orientation-white .ranks :nth-child(even),
+.board-theme-classic_wood .cg-wrap.orientation-white .files :nth-child(odd),
+.board-theme-classic_wood .cg-wrap.orientation-black .ranks :nth-child(odd),
+.board-theme-classic_wood .cg-wrap.orientation-black .files :nth-child(even) {
+  color: #fff6e6;
+  font-weight: 700;
+}
+
+/* ---------- 3. Board Theme: Emerald Linen ---------- */
+.board-theme-emerald_linen .cg-wrap cg-board {
+  background-color: #eeeed2;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 2' shape-rendering='crispEdges'%3E%3Crect width='2' height='2' fill='%23EEEED2'/%3E%3Crect x='1' y='0' width='1' height='1' fill='%23769656'/%3E%3Crect x='0' y='1' width='1' height='1' fill='%23769656'/%3E%3C/svg%3E");
+  background-size: 25% 25%;
+}
+
+.board-theme-emerald_linen .cg-wrap.orientation-white .ranks :nth-child(odd),
+.board-theme-emerald_linen .cg-wrap.orientation-white .files :nth-child(even),
+.board-theme-emerald_linen .cg-wrap.orientation-black .ranks :nth-child(even),
+.board-theme-emerald_linen .cg-wrap.orientation-black .files :nth-child(odd) {
+  color: #55703a;
+  font-weight: 700;
+}
+
+.board-theme-emerald_linen .cg-wrap.orientation-white .ranks :nth-child(even),
+.board-theme-emerald_linen .cg-wrap.orientation-white .files :nth-child(odd),
+.board-theme-emerald_linen .cg-wrap.orientation-black .ranks :nth-child(odd),
+.board-theme-emerald_linen .cg-wrap.orientation-black .files :nth-child(even) {
+  color: #f6f6e4;
+  font-weight: 700;
+}
+
+/* ---------- 4. Board Theme: Ocean Slate ---------- */
+.board-theme-ocean_slate .cg-wrap cg-board {
+  background-color: #e4eaf0;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 2' shape-rendering='crispEdges'%3E%3Crect width='2' height='2' fill='%23E4EAF0'/%3E%3Crect x='1' y='0' width='1' height='1' fill='%235D7A97'/%3E%3Crect x='0' y='1' width='1' height='1' fill='%235D7A97'/%3E%3C/svg%3E");
+  background-size: 25% 25%;
+}
+
+.board-theme-ocean_slate .cg-wrap.orientation-white .ranks :nth-child(odd),
+.board-theme-ocean_slate .cg-wrap.orientation-white .files :nth-child(even),
+.board-theme-ocean_slate .cg-wrap.orientation-black .ranks :nth-child(even),
+.board-theme-ocean_slate .cg-wrap.orientation-black .files :nth-child(odd) {
+  color: #3f5870;
+  font-weight: 700;
+}
+
+.board-theme-ocean_slate .cg-wrap.orientation-white .ranks :nth-child(even),
+.board-theme-ocean_slate .cg-wrap.orientation-white .files :nth-child(odd),
+.board-theme-ocean_slate .cg-wrap.orientation-black .ranks :nth-child(odd),
+.board-theme-ocean_slate .cg-wrap.orientation-black .files :nth-child(even) {
+  color: #f3f7fa;
+  font-weight: 700;
+}
+
+/* ---------- Enhanced Highlights, Coordinates & Legal Indicators ---------- */
+.cg-wrap coords {
+  font-family: 'Inter', system-ui, sans-serif;
+  font-size: 10px;
+  line-height: 1;
+}
+
+.cg-wrap coords.ranks {
+  top: 2px;
+  right: auto;
+  left: 3px;
+}
+
+.cg-wrap coords.files {
+  bottom: 2px;
+  left: 0;
+  text-align: right;
+  padding-right: 3px;
+}
+
+.cg-wrap cg-board square.last-move {
+  background-color: rgba(235, 198, 52, 0.44);
+}
+
+.cg-wrap cg-board square.selected {
+  background-color: rgba(20, 95, 55, 0.48);
+}
+
+.cg-wrap cg-board square.move-dest {
+  background: radial-gradient(
+    rgba(20, 85, 30, 0.45) 0%,
+    rgba(20, 85, 30, 0.45) 21%,
+    transparent 23%
+  );
+}
+
+.cg-wrap cg-board square.oc.move-dest {
+  background: radial-gradient(
+    transparent 0%,
+    transparent 76%,
+    rgba(20, 85, 30, 0.42) 78%
+  );
+}
+
+.cg-wrap cg-board square.move-dest:hover,
+.cg-wrap cg-board square.move-dest.hover {
+  background: rgba(20, 85, 30, 0.34);
+}
+
+/* ---------- Piece Theme: Chessnut Pro (Apache-2.0, LexLuengas) ---------- */
+.piece-theme-chessnut .cg-wrap piece {
+  background-size: 92% 92%;
+  background-position: center center;
+  background-repeat: no-repeat;
+  filter: drop-shadow(0 1.5px 2px rgba(0, 0, 0, 0.32));
+}
+
+.piece-theme-chessnut .cg-wrap piece.white {
+  filter: drop-shadow(0 1.5px 2px rgba(15, 15, 15, 0.42));
+}
+
+.piece-theme-chessnut .cg-wrap piece.black {
+  filter: drop-shadow(0 1px 1.5px rgba(255, 255, 255, 0.14))
+    drop-shadow(0 1.5px 2px rgba(0, 0, 0, 0.45));
+}
+
+.piece-theme-chessnut .cg-wrap piece.pawn.white {
+  background-image: url('./pieces/chessnut/wP.svg');
+}
+.piece-theme-chessnut .cg-wrap piece.knight.white {
+  background-image: url('./pieces/chessnut/wN.svg');
+}
+.piece-theme-chessnut .cg-wrap piece.bishop.white {
+  background-image: url('./pieces/chessnut/wB.svg');
+}
+.piece-theme-chessnut .cg-wrap piece.rook.white {
+  background-image: url('./pieces/chessnut/wR.svg');
+}
+.piece-theme-chessnut .cg-wrap piece.queen.white {
+  background-image: url('./pieces/chessnut/wQ.svg');
+}
+.piece-theme-chessnut .cg-wrap piece.king.white {
+  background-image: url('./pieces/chessnut/wK.svg');
+}
+
+.piece-theme-chessnut .cg-wrap piece.pawn.black {
+  background-image: url('./pieces/chessnut/bP.svg');
+}
+.piece-theme-chessnut .cg-wrap piece.knight.black {
+  background-image: url('./pieces/chessnut/bN.svg');
+}
+.piece-theme-chessnut .cg-wrap piece.bishop.black {
+  background-image: url('./pieces/chessnut/bB.svg');
+}
+.piece-theme-chessnut .cg-wrap piece.rook.black {
+  background-image: url('./pieces/chessnut/bR.svg');
+}
+.piece-theme-chessnut .cg-wrap piece.queen.black {
+  background-image: url('./pieces/chessnut/bQ.svg');
+}
+.piece-theme-chessnut .cg-wrap piece.king.black {
+  background-image: url('./pieces/chessnut/bK.svg');
+}

@@ -2,6 +2,7 @@ export type Side = 'white' | 'black';
 
 export type MoveClassification =
   | 'brilliant'
+  | 'great'
   | 'best'
   | 'excellent'
   | 'good'
@@ -9,6 +10,52 @@ export type MoveClassification =
   | 'mistake'
   | 'blunder'
   | 'missed_win';
+
+export type TacticalMotifType =
+  | 'fork'
+  | 'pin'
+  | 'skewer'
+  | 'discovered_attack'
+  | 'discovered_check'
+  | 'sacrifice'
+  | 'mating_attack'
+  | 'hanging_piece'
+  | 'deflection'
+  | 'removing_defender'
+  | 'zwischenzug'
+  | 'interference'
+  | 'trapped_piece'
+  | 'promotion'
+  | 'defensive_resource'
+  | 'counterattack'
+  | 'positional_loss';
+
+export interface TacticalMotif {
+  type: TacticalMotifType;
+  label: string;
+  detail: string;
+}
+
+export interface OpeningInfo {
+  eco: string;
+  name: string;
+  variation?: string;
+  matchedPly: number;
+}
+
+export type BoardThemeId =
+  | 'ivory_walnut'
+  | 'classic_wood'
+  | 'emerald_linen'
+  | 'ocean_slate';
+
+export type PieceThemeId = 'chessnut' | 'cburnett';
+
+export type PlayStrengthPreset =
+  | 'max'
+  | 'club_1800'
+  | 'casual_1400'
+  | 'beginner_1000';
 
 export interface WdlTriple {
   /** Permille 0..1000 */
@@ -70,6 +117,11 @@ export interface MoveExplanation {
   bestMoveUci: string;
   playedMoveSan: string;
   playedMoveUci: string;
+  headline: string;
+  motifs: TacticalMotif[];
+  terminologyDetails: string[];
+  threatsAndTargets: string[];
+  whyAlternativeWeaker: string;
   whatWentWrong: string[];
   opponentRefutationUci: string[];
   opponentRefutationSan: string[];
@@ -154,6 +206,8 @@ export interface PlayGameRecord {
   initialFen: string;
   movesUci: string[];
   movesSan: string[];
+  positionHistory: string[];
+  strengthPreset: PlayStrengthPreset;
   status: 'active' | 'white_win' | 'black_win' | 'draw';
   reason: string;
   updatedAt: number;

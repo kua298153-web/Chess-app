@@ -17,6 +17,8 @@ import {
   getAnalysisButtonState,
   runProgressiveFullGameAnalysis,
 } from '../analysis/gameAnalyzer.ts';
+import { renderCapturedStripHtml } from '../analysis/material.ts';
+import { detectOpeningForPath } from '../analysis/openings.ts';
 import {
   createSampleMasterGame,
   exportGameToPgn,
@@ -40,7 +42,7 @@ import type {
   Side,
   StoredGame,
 } from '../types/chess.ts';
-import { BoardView, type BoardArrow, type BoardMoveEvent } from './BoardView.ts';
+import { BoardView, type BoardArrow, type BoardMoveEvent, type DrawBrush } from './BoardView.ts';
 import { renderAccuracyGraph, renderEvaluationGraph } from './GraphsView.ts';
 
 type SubTab = 'moves' | 'accuracy' | 'pgn';
@@ -72,12 +74,14 @@ function badgeSymbol(c: MoveClassification): string {
   switch (c) {
     case 'brilliant':
       return '!!';
+    case 'great':
+      return '!';
     case 'best':
       return '★';
     case 'excellent':
-      return '!';
-    case 'good':
       return '✓';
+    case 'good':
+      return '·';
     case 'inaccuracy':
       return '?!';
     case 'mistake':
@@ -98,6 +102,7 @@ export class AnalysisSection {
   private savedGames: StoredGame[] = [];
   private activeNodeId: string | null = null;
   private activeTab: SubTab = 'moves';
+  private activeBrush: DrawBrush | null = null;
 
   private infiniteActive = false;
   private infiniteLines: EngineLine[] = [];
@@ -114,8 +119,11 @@ export class AnalysisSection {
   private statusNotice = '';
 
   // DOM refs
+  private evalBarEl!: HTMLElement;
   private evalFillEl!: HTMLElement;
   private evalTextEl!: HTMLElement;
+  private topStripEl!: HTMLElement;
+  private bottomStripEl!: HTMLElement;
   private engineMetaEl!: HTMLElement;
   private linesEl!: HTMLElement;
   private infiniteBtn!: HTMLButtonElement;
@@ -124,6 +132,7 @@ export class AnalysisSection {
   private tabContentEl!: HTMLElement;
   private tabButtons!: NodeListOf<HTMLButtonElement>;
   private replayBannerEl!: HTMLElement;
+  private openingBannerEl!: HTMLElement;
 
   constructor(root: HTMLElement, engine: EngineManager) {
     this.root = root;
@@ -139,13 +148,17 @@ export class AnalysisSection {
     this.root.innerHTML = `
       <div class="analysis-layout">
         <div class="board-column">
+          <div class="player-strip top" id="analysis-top-strip"></div>
+
           <div class="board-stage">
-            <div class="eval-bar" aria-label="Engine evaluation bar">
+            <div class="eval-bar" id="analysis-eval-bar" aria-label="Engine evaluation bar">
               <div class="eval-bar-white" id="analysis-eval-fill" style="height: 50%"></div>
               <span class="eval-bar-score" id="analysis-eval-score">0.00</span>
             </div>
             <div class="board-frame" id="analysis-board-container"></div>
           </div>
+
+          <div class="player-strip bottom" id="analysis-bottom-strip"></div>
 
           <div class="replay-banner hidden" id="analysis-replay-banner"></div>
 
@@ -155,6 +168,16 @@ export class AnalysisSection {
             <button type="button" class="ctrl-btn" id="nav-next" aria-label="Next move">&gt;</button>
             <button type="button" class="ctrl-btn" id="nav-end" aria-label="Go to end">&gt;|</button>
             <button type="button" class="ctrl-btn" id="nav-flip" aria-label="Flip board">Flip</button>
+          </div>
+
+          <div class="annotation-bar" aria-label="Board arrow and circle annotation tools">
+            <span class="anno-label">Draw:</span>
+            <button type="button" class="anno-brush green" data-brush="green" aria-label="Green arrow or circle brush">G</button>
+            <button type="button" class="anno-brush red" data-brush="red" aria-label="Red arrow or circle brush">R</button>
+            <button type="button" class="anno-brush blue" data-brush="blue" aria-label="Blue arrow or circle brush">B</button>
+            <button type="button" class="anno-brush yellow" data-brush="yellow" aria-label="Yellow arrow or circle brush">Y</button>
+            <button type="button" class="anno-clear" id="btn-clear-drawings" aria-label="Clear board arrows and circles">Clear</button>
+            <span class="anno-hint" id="anno-mode-hint">Normal move input</span>
           </div>
 
           <div class="engine-strip">
@@ -172,6 +195,7 @@ export class AnalysisSection {
 
         <div class="inspector-column">
           <div class="game-header-bar" id="analysis-game-header"></div>
+          <div class="opening-eco-bar" id="analysis-opening-banner"></div>
 
           <div class="subtabs" role="tablist">
             <button type="button" class="subtab active" data-tab="moves" role="tab">Moves</button>
@@ -187,8 +211,11 @@ export class AnalysisSection {
     const boardContainer = this.root.querySelector<HTMLElement>('#analysis-board-container')!;
     this.board = new BoardView(boardContainer, (ev) => this.handleBoardMove(ev));
 
+    this.evalBarEl = this.root.querySelector('#analysis-eval-bar')!;
     this.evalFillEl = this.root.querySelector('#analysis-eval-fill')!;
     this.evalTextEl = this.root.querySelector('#analysis-eval-score')!;
+    this.topStripEl = this.root.querySelector('#analysis-top-strip')!;
+    this.bottomStripEl = this.root.querySelector('#analysis-bottom-strip')!;
     this.engineMetaEl = this.root.querySelector('#analysis-engine-meta')!;
     this.linesEl = this.root.querySelector('#analysis-engine-lines')!;
     this.infiniteBtn = this.root.querySelector('#btn-infinite-toggle')!;
@@ -197,12 +224,35 @@ export class AnalysisSection {
     this.tabContentEl = this.root.querySelector('#analysis-tab-content')!;
     this.tabButtons = this.root.querySelectorAll('.subtab');
     this.replayBannerEl = this.root.querySelector('#analysis-replay-banner')!;
+    this.openingBannerEl = this.root.querySelector('#analysis-opening-banner')!;
 
     this.root.querySelector('#nav-start')?.addEventListener('click', () => this.goToStart());
     this.root.querySelector('#nav-prev')?.addEventListener('click', () => this.goPrev());
     this.root.querySelector('#nav-next')?.addEventListener('click', () => this.goNext());
     this.root.querySelector('#nav-end')?.addEventListener('click', () => this.goToEnd());
-    this.root.querySelector('#nav-flip')?.addEventListener('click', () => this.board.flip());
+    this.root.querySelector('#nav-flip')?.addEventListener('click', () => {
+      this.board.flip();
+      this.renderPlayerStrips();
+      this.syncEvalBarOrientation();
+    });
+
+    const brushButtons = this.root.querySelectorAll<HTMLButtonElement>('.anno-brush');
+    const annoHint = this.root.querySelector<HTMLElement>('#anno-mode-hint')!;
+    brushButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const chosen = btn.dataset.brush as DrawBrush;
+        this.activeBrush = this.activeBrush === chosen ? null : chosen;
+        this.board.setAnnotationBrush(this.activeBrush);
+        brushButtons.forEach((b) => b.classList.toggle('active', b.dataset.brush === this.activeBrush));
+        annoHint.textContent = this.activeBrush
+          ? `Drawing ${this.activeBrush} shapes (tap square / drag arrow)`
+          : 'Normal move input';
+      });
+    });
+
+    this.root.querySelector('#btn-clear-drawings')?.addEventListener('click', () => {
+      this.board.clearDrawings();
+    });
 
     this.infiniteBtn.addEventListener('click', () => void this.toggleInfiniteAnalysis());
     this.fullAnalyzeBtn.addEventListener('click', () => {
@@ -296,13 +346,11 @@ export class AnalysisSection {
   }
 
   private handleBoardMove(ev: BoardMoveEvent): void {
-    // Exit replay if user plays manually on the board
     this.replaySession = null;
 
     const parentNode = findNodeById(this.currentGame.rootChildren, this.activeNodeId);
     const siblingList = parentNode ? parentNode.children : this.currentGame.rootChildren;
 
-    // If this move already exists in children, jump to it!
     const existing = siblingList.find((c) => c.uci === ev.uci);
     if (existing) {
       this.activeNodeId = existing.id;
@@ -402,9 +450,69 @@ export class AnalysisSection {
     this.syncUiAfterPositionChange();
   }
 
+  private syncEvalBarOrientation(): void {
+    const flipped = this.board.getOrientation() === 'black';
+    this.evalBarEl.classList.toggle('flipped', flipped);
+  }
+
+  private renderPlayerStrips(): void {
+    const fen = this.getActivePositionFen();
+    const orientation = this.board.getOrientation();
+    const topSide: Side = orientation === 'white' ? 'black' : 'white';
+    const bottomSide: Side = orientation;
+
+    const setup = parseFen(fen);
+    const turn: Side = setup.isOk ? setup.value.turn : 'white';
+
+    const renderBar = (side: Side): string => {
+      const name = side === 'white' ? this.currentGame.white : this.currentGame.black;
+      const isTurn = turn === side;
+      return `
+        <div class="strip-player">
+          <span class="side-piece-dot ${side}"></span>
+          <span class="strip-name">${escapeHtml(name)}</span>
+          ${isTurn ? '<span class="turn-dot" title="To move"></span>' : ''}
+        </div>
+        <div class="strip-material">${renderCapturedStripHtml(fen, side)}</div>
+      `;
+    };
+
+    this.topStripEl.innerHTML = renderBar(topSide);
+    this.bottomStripEl.innerHTML = renderBar(bottomSide);
+  }
+
+  private renderOpeningBanner(): void {
+    if (!this.openingBannerEl) return;
+    const path = this.activeNodeId
+      ? findPathToNode(this.currentGame.rootChildren, this.activeNodeId)
+      : getMainlineNodes(this.currentGame.rootChildren);
+    const opening = detectOpeningForPath(this.currentGame.initialFen, path);
+
+    if (opening) {
+      this.openingBannerEl.innerHTML = `
+        <span class="eco-code">${escapeHtml(opening.eco)}</span>
+        <span class="eco-name">${escapeHtml(opening.name)}${
+          opening.variation ? ` · <span class="eco-var">${escapeHtml(opening.variation)}</span>` : ''
+        }</span>
+      `;
+    } else if (this.currentGame.initialFen !== INITIAL_FEN) {
+      this.openingBannerEl.innerHTML = `
+        <span class="eco-code">FEN</span>
+        <span class="eco-name">Custom Starting Position</span>
+      `;
+    } else {
+      this.openingBannerEl.innerHTML = `
+        <span class="eco-code">—</span>
+        <span class="eco-name">Starting Position · Play moves to detect ECO opening</span>
+      `;
+    }
+  }
+
   private syncUiAfterPositionChange(): void {
     this.syncBoardAndBanner();
+    this.syncEvalBarOrientation();
     this.renderHeader();
+    this.renderOpeningBanner();
     this.renderActiveTab();
     this.updateActionButtons();
 
@@ -446,6 +554,11 @@ export class AnalysisSection {
         if (uci.length >= 4) {
           arrows.push({ from: uci.slice(0, 2), to: uci.slice(2, 4), brush: 'green' });
         }
+        // Subtle blue arrow for second MultiPV variation
+        const secondUci = this.infiniteLines[1]?.pv[0];
+        if (secondUci && secondUci.length >= 4) {
+          arrows.push({ from: secondUci.slice(0, 2), to: secondUci.slice(2, 4), brush: 'blue' });
+        }
       } else {
         const node = findNodeById(this.currentGame.rootChildren, this.activeNodeId);
         if (node?.analysis && isQuestionableClassification(node.analysis.classification)) {
@@ -457,6 +570,12 @@ export class AnalysisSection {
           if (refUci && refUci.length >= 4) {
             arrows.push({ from: refUci.slice(0, 2), to: refUci.slice(2, 4), brush: 'red' });
           }
+        } else if (node?.analysis?.bestMoveUci && node.analysis.bestMoveUci.length >= 4) {
+          arrows.push({
+            from: node.analysis.bestMoveUci.slice(0, 2),
+            to: node.analysis.bestMoveUci.slice(2, 4),
+            brush: 'green',
+          });
         }
       }
     }
@@ -467,6 +586,8 @@ export class AnalysisSection {
       interactiveColor: this.replaySession ? 'none' : 'both',
       arrows,
     });
+
+    this.renderPlayerStrips();
 
     if (this.replaySession) {
       const s = this.replaySession;
@@ -504,29 +625,46 @@ export class AnalysisSection {
     }
 
     if (lines.length === 0) {
-      this.linesEl.innerHTML = `<div class="engine-line-placeholder">Tap <strong>Infinite</strong> for unlimited position search or <strong>Analyze Game</strong> for full-game scoring.</div>`;
+      this.linesEl.innerHTML = `<div class="engine-line-placeholder">Tap <strong>Infinite</strong> for MultiPV-3 analysis or <strong>Analyze Game</strong> for full-game scoring.</div>`;
       return;
     }
 
+    const baseFen = this.getActivePositionFen();
+
     this.linesEl.innerHTML = lines
       .slice(0, 3)
-      .map((line) => {
+      .map((line, idx) => {
         const wdl = line.wdl;
         const wdlStr = wdl
-          ? `W${Math.round(wdl.win / 10)}% D${Math.round(wdl.draw / 10)}% L${Math.round(wdl.loss / 10)}%`
+          ? `W${Math.round(wdl.win / 10)} D${Math.round(wdl.draw / 10)} L${Math.round(wdl.loss / 10)}`
           : '';
         return `
-          <div class="engine-line-row">
+          <button type="button" class="engine-line-row clickable" data-pv-idx="${idx}" title="Tap to preview engine variation on board">
+            <span class="pv-rank">#${idx + 1}</span>
             <span class="line-score ${line.eval.value >= 0 ? 'pos' : 'neg'}">${escapeHtml(
               formatEvalShort(line.eval)
             )}</span>
             <span class="line-depth">d${line.depth}</span>
             <span class="line-pv">${escapeHtml(line.sanPv.join(' '))}</span>
             ${wdlStr ? `<span class="line-wdl">${wdlStr}</span>` : ''}
-          </div>
+          </button>
         `;
       })
       .join('');
+
+    this.linesEl.querySelectorAll<HTMLButtonElement>('.engine-line-row').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.pvIdx ?? '0');
+        const line = lines[idx];
+        if (!line || line.pv.length === 0) return;
+        this.startReplaySession(
+          `Stockfish Line #${idx + 1} (${formatEvalShort(line.eval)}, d${line.depth})`,
+          baseFen,
+          line.pv,
+          line.sanPv
+        );
+      });
+    });
   }
 
   private onEngineTelemetry(t: EngineTelemetry): void {
@@ -730,12 +868,10 @@ export class AnalysisSection {
           </button>
         `);
 
-        // Render sibling variations branching off before continuing mainline
         const parentSiblings = cur.parentId
           ? findNodeById(this.currentGame.rootChildren, cur.parentId)?.children ?? []
           : this.currentGame.rootChildren;
 
-        // If cur is the first child of its parent, render any alternative siblings right after cur
         if (parentSiblings[0]?.id === cur.id && parentSiblings.length > 1) {
           for (let v = 1; v < parentSiblings.length; v++) {
             parts.push(
@@ -758,7 +894,7 @@ export class AnalysisSection {
     this.tabContentEl.innerHTML = `
       ${moveDetailCard}
       <div class="moves-tree-card">
-        <div class="section-label">Move Tree &amp; Variations</div>
+        <div class="section-label">Interactive Move Tree &amp; Variations</div>
         <div class="moves-grid">
           ${
             this.currentGame.rootChildren.length > 0
@@ -799,8 +935,10 @@ export class AnalysisSection {
               <strong>${node.moveNumber}${node.turn === 'white' ? '.' : '...'} ${escapeHtml(node.san)}</strong>
               <span class="muted"> · Not yet analyzed</span>
             </div>
-            <button type="button" class="pill-btn accent" id="btn-explain-this-move">
-              ${this.explainingNodeId === node.id ? 'Calculating…' : 'Analyze Move'}
+            <button type="button" class="pill-btn accent" id="btn-explain-this-move" ${
+              this.explainingNodeId === node.id ? 'disabled' : ''
+            }>
+              ${this.explainingNodeId === node.id ? 'Calculating…' : 'Analyze & Explain Move'}
             </button>
           </div>
         </div>
@@ -829,23 +967,21 @@ export class AnalysisSection {
           <span>Played: (${formatEvalShort(a.playedEvalWhite)}) · Depth ${a.depth}</span>
         </div>
 
-        ${
-          questionable
-            ? `<div class="explain-action-row">
-                <button type="button" class="explain-btn" id="btn-explain-this-move" ${
-                  this.explainingNodeId === node.id ? 'disabled' : ''
-                }>
-                  ${
-                    this.explainingNodeId === node.id
-                      ? 'Running Stockfish 19 Calculation…'
-                      : exp
-                        ? 'Refresh Engine Explanation'
-                        : 'Explain This Move'
-                  }
-                </button>
-              </div>`
-            : ''
-        }
+        <div class="explain-action-row">
+          <button type="button" class="${questionable ? 'explain-btn' : 'pill-btn accent'}" style="${
+            questionable ? '' : 'width: 100%;'
+          }" id="btn-explain-this-move" ${this.explainingNodeId === node.id ? 'disabled' : ''}>
+            ${
+              this.explainingNodeId === node.id
+                ? 'Running Stockfish 19 Calculation…'
+                : exp
+                  ? 'Refresh Engine Explanation'
+                  : questionable
+                    ? 'Explain This Move'
+                    : 'Explain Why Move Is Strong'
+            }
+          </button>
+        </div>
 
         ${exp ? this.renderExplanationPanel(exp) : ''}
       </div>
@@ -853,18 +989,44 @@ export class AnalysisSection {
   }
 
   private renderExplanationPanel(exp: MoveExplanation): string {
+    const motifBadges = exp.motifs
+      .map(
+        (m) =>
+          `<span class="motif-pill motif-${m.type}" title="${escapeHtml(m.detail)}">${escapeHtml(
+            m.label
+          )}</span>`
+      )
+      .join('');
+
     return `
       <div class="explanation-box">
-        <div class="exp-heading">Stockfish 19 Tactical Breakdown (Depth ${exp.depth})</div>
+        <div class="exp-heading">Stockfish 19 Tactical &amp; Strategic Breakdown (Depth ${exp.depth})</div>
+        ${exp.headline ? `<div class="exp-headline">${escapeHtml(exp.headline)}</div>` : ''}
+        ${motifBadges ? `<div class="exp-motifs-row">${motifBadges}</div>` : ''}
         <ul class="exp-bullets">
           ${exp.whatWentWrong.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}
         </ul>
+        ${
+          exp.terminologyDetails && exp.terminologyDetails.length > 0
+            ? `<div class="exp-term-section">
+                 <div class="exp-subhead">Verified Motifs &amp; Geometry</div>
+                 <ul class="exp-bullets muted-list">
+                   ${exp.terminologyDetails.map((d) => `<li>${escapeHtml(d)}</li>`).join('')}
+                 </ul>
+               </div>`
+            : ''
+        }
+        ${
+          exp.whyAlternativeWeaker
+            ? `<div class="exp-compare-note">${escapeHtml(exp.whyAlternativeWeaker)}</div>`
+            : ''
+        }
         <div class="exp-line">
           <div class="exp-line-text">${escapeHtml(exp.refutationSummary)}</div>
           ${
             exp.opponentRefutationUci.length > 0
               ? `<button type="button" class="pill-btn danger-outline" id="btn-replay-refutation">
-                   Replay Opponent Threat
+                   Replay Opponent Continuation
                  </button>`
               : ''
           }
@@ -910,7 +1072,7 @@ export class AnalysisSection {
       const exp = node.analysis?.explanation;
       if (!exp) return;
       this.startReplaySession(
-        `Opponent Threat after ${node.san}`,
+        `Opponent Line after ${node.san}`,
         exp.startFenAfter,
         exp.opponentRefutationUci,
         exp.opponentRefutationSan
@@ -966,6 +1128,7 @@ export class AnalysisSection {
     const summary = this.currentGame.accuracySummary;
     const classes: MoveClassification[] = [
       'brilliant',
+      'great',
       'best',
       'excellent',
       'good',

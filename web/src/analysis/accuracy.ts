@@ -177,6 +177,15 @@ export function classifyMove(params: {
   }
 
   if (playedUci === bestMoveUci || (expectedLoss <= 0.004 && bestCpMover - playedCpMover <= 5)) {
+    if (
+      playedUci === bestMoveUci &&
+      secondBestExpected !== undefined &&
+      expectedBest - secondBestExpected >= 0.08 &&
+      expectedBest < 0.94 &&
+      expectedPlayed >= 0.35
+    ) {
+      return 'great';
+    }
     return 'best';
   }
   if (expectedLoss <= 0.02) return 'excellent';
@@ -255,6 +264,7 @@ export function buildMoveAnalysis(params: {
 function emptyCounts(): Record<MoveClassification, number> {
   return {
     brilliant: 0,
+    great: 0,
     best: 0,
     excellent: 0,
     good: 0,
@@ -326,6 +336,8 @@ export function classificationLabel(c: MoveClassification): string {
   switch (c) {
     case 'brilliant':
       return 'Brilliant';
+    case 'great':
+      return 'Great';
     case 'best':
       return 'Best';
     case 'excellent':

@@ -15,6 +15,8 @@ function colorForClass(cls?: string): string {
   switch (cls) {
     case 'brilliant':
       return '#22D3EE';
+    case 'great':
+      return '#60A5FA';
     case 'best':
       return '#22C55E';
     case 'excellent':
@@ -82,7 +84,13 @@ export function renderEvaluationGraph(
   const circles = points
     .filter((p) => {
       const c = p.node.analysis?.classification;
-      return c === 'blunder' || c === 'mistake' || c === 'missed_win' || c === 'brilliant';
+      return (
+        c === 'blunder' ||
+        c === 'mistake' ||
+        c === 'missed_win' ||
+        c === 'brilliant' ||
+        c === 'great'
+      );
     })
     .map(
       (p) =>

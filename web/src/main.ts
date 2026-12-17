@@ -1,10 +1,16 @@
 import '@lichess-org/chessground/assets/chessground.base.css';
 import '@lichess-org/chessground/assets/chessground.brown.css';
 import '@lichess-org/chessground/assets/chessground.cburnett.css';
+import './styles/boardThemes.css';
 import './styles/main.css';
 
 import { EngineManager } from './engine/EngineManager.ts';
-import type { EngineTelemetry } from './types/chess.ts';
+import {
+  BOARD_THEMES,
+  PIECE_THEMES,
+  preferencesStore,
+} from './storage/preferences.ts';
+import type { BoardThemeId, EngineTelemetry, PieceThemeId } from './types/chess.ts';
 import { AnalysisSection } from './ui/AnalysisSection.ts';
 import { PlaySection } from './ui/PlaySection.ts';
 
@@ -99,10 +105,15 @@ function bootstrapApp(): void {
               <span class="brand-sub">Stockfish 19 · Offline Personal Suite</span>
             </div>
           </div>
-          <button type="button" class="engine-status-pill" id="btn-engine-info" aria-label="Stockfish 19 offline engine status">
-            <span class="status-dot" id="engine-status-dot"></span>
-            <span id="engine-status-label">Standby</span>
-          </button>
+          <div class="top-bar-actions">
+            <button type="button" class="top-icon-btn" id="btn-appearance" aria-label="Customize board and piece themes">
+              Themes
+            </button>
+            <button type="button" class="engine-status-pill" id="btn-engine-info" aria-label="Stockfish 19 offline engine status">
+              <span class="status-dot" id="engine-status-dot"></span>
+              <span id="engine-status-label">Standby</span>
+            </button>
+          </div>
         </header>
 
         <div class="engine-error-banner hidden" id="engine-error-banner" role="status">
@@ -133,6 +144,16 @@ function bootstrapApp(): void {
             <div class="modal-actions">
               <button type="button" class="pill-btn accent" id="btn-reverify-engine">Re-Verify / Retry</button>
               <button type="button" class="pill-btn ghost" id="btn-close-modal">Close</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-backdrop hidden" id="appearance-modal">
+          <div class="modal-card">
+            <div class="modal-title">Board &amp; Piece Appearance</div>
+            <div class="modal-body" id="appearance-modal-body"></div>
+            <div class="modal-actions">
+              <button type="button" class="pill-btn gold" id="btn-close-appearance">Done</button>
             </div>
           </div>
         </div>
@@ -180,10 +201,83 @@ function bootstrapApp(): void {
       });
     });
 
+    const engineModalEl = appRoot.querySelector<HTMLElement>('#engine-modal')!;
+    const appearanceModalEl = appRoot.querySelector<HTMLElement>('#appearance-modal')!;
+    const appearanceBodyEl = appRoot.querySelector<HTMLElement>('#appearance-modal-body')!;
+
+    const renderAppearanceModal = () => {
+      const prefs = preferencesStore.get();
+      appearanceBodyEl.innerHTML = `
+        <div class="section-label" style="margin-bottom: 4px;">Board Theme</div>
+        <div class="theme-grid">
+          ${BOARD_THEMES.map(
+            (t) => `
+            <button type="button" class="theme-choice ${prefs.boardTheme === t.id ? 'active' : ''}" data-board-theme="${t.id}">
+              <span class="theme-swatch">
+                <span style="background: ${t.lightHex}"></span>
+                <span style="background: ${t.darkHex}"></span>
+              </span>
+              <span>${escapeHtml(t.label)}</span>
+            </button>`
+          ).join('')}
+        </div>
+
+        <div class="section-label" style="margin-top: 8px; margin-bottom: 4px;">Piece Style</div>
+        <div class="theme-grid two-col">
+          ${PIECE_THEMES.map(
+            (p) => `
+            <button type="button" class="theme-choice ${prefs.pieceTheme === p.id ? 'active' : ''}" data-piece-theme="${p.id}">
+              <span>${escapeHtml(p.label)}</span>
+            </button>`
+          ).join('')}
+        </div>
+
+        <label class="play-toggle-row" style="margin-top: 8px;">
+          <input type="checkbox" id="pref-show-coords" ${prefs.showCoordinates ? 'checked' : ''} />
+          <span>Show rank &amp; file coordinates (a–h, 1–8)</span>
+        </label>
+
+        <div class="fixed-spec-note" style="margin-top: 8px;">
+          Chessnut Pro pieces: Copyright 2015 Alexis Luengas (Apache-2.0) · Engine: Stockfish 19.0.2 WASM (GPL-3.0).
+        </div>
+      `;
+
+      appearanceBodyEl.querySelectorAll<HTMLButtonElement>('[data-board-theme]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          preferencesStore.update({ boardTheme: btn.dataset.boardTheme as BoardThemeId });
+          renderAppearanceModal();
+        });
+      });
+
+      appearanceBodyEl.querySelectorAll<HTMLButtonElement>('[data-piece-theme]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          preferencesStore.update({ pieceTheme: btn.dataset.pieceTheme as PieceThemeId });
+          renderAppearanceModal();
+        });
+      });
+
+      appearanceBodyEl.querySelector<HTMLInputElement>('#pref-show-coords')?.addEventListener('change', (ev) => {
+        const checked = (ev.target as HTMLInputElement).checked;
+        preferencesStore.update({ showCoordinates: checked });
+      });
+    };
+
+    appRoot.querySelector('#btn-appearance')?.addEventListener('click', () => {
+      renderAppearanceModal();
+      appearanceModalEl.classList.remove('hidden');
+    });
+
+    appRoot.querySelector('#btn-close-appearance')?.addEventListener('click', () => {
+      appearanceModalEl.classList.add('hidden');
+    });
+
     win.__ashlokHandleBack = () => {
-      const modal = appRoot.querySelector('#engine-modal')!;
-      if (!modal.classList.contains('hidden')) {
-        modal.classList.add('hidden');
+      if (!appearanceModalEl.classList.contains('hidden')) {
+        appearanceModalEl.classList.add('hidden');
+        return true;
+      }
+      if (!engineModalEl.classList.contains('hidden')) {
+        engineModalEl.classList.add('hidden');
         return true;
       }
       if (currentSection === 'play') {
@@ -197,7 +291,6 @@ function bootstrapApp(): void {
     const statusLabel = appRoot.querySelector<HTMLElement>('#engine-status-label')!;
     const engineErrorBanner = appRoot.querySelector<HTMLElement>('#engine-error-banner')!;
     const engineErrorBannerText = appRoot.querySelector<HTMLElement>('#engine-error-banner-text')!;
-    const modalEl = appRoot.querySelector<HTMLElement>('#engine-modal')!;
     const modalBodyEl = appRoot.querySelector<HTMLElement>('#engine-modal-body')!;
 
     let latestTelemetry: EngineTelemetry = engine.getTelemetry();
@@ -208,7 +301,7 @@ function bootstrapApp(): void {
         <div class="modal-kv"><span>Build</span><strong>stockfish-19-single.wasm (GPL-3.0)</strong></div>
         <div class="modal-kv"><span>Binary Size</span><strong>${formatMb(t.wasmBytes || t.expectedWasmBytes)}</strong></div>
         <div class="modal-kv"><span>Offline Asset</span><strong>${t.cachedOffline ? 'Bundled Offline Asset' : 'Local Asset Stream'}</strong></div>
-        <div class="modal-kv"><span>Strength Policy</span><strong>Skill Level 20 · LimitStrength Off</strong></div>
+        <div class="modal-kv"><span>Analysis Policy</span><strong>Skill Level 20 · LimitStrength Off</strong></div>
         <div class="modal-kv"><span>Status</span><strong>${t.status.toUpperCase()}</strong></div>
         ${t.errorMessage ? `<div class="notice-bar">${escapeHtml(t.errorMessage)}</div>` : ''}
       `;
@@ -216,7 +309,6 @@ function bootstrapApp(): void {
 
     const startEngineWithIsolation = (forceReverify = false) => {
       void engine.ensureReady(forceReverify).catch((err) => {
-        // Caught cleanly so Stockfish failure never blocks or crashes the UI
         console.warn('[Ashlok] Stockfish engine startup error (UI remains active):', err);
       });
     };
@@ -249,18 +341,18 @@ function bootstrapApp(): void {
         statusLabel.textContent = 'Standby';
         engineErrorBanner.classList.add('hidden');
       }
-      if (!modalEl.classList.contains('hidden')) {
+      if (!engineModalEl.classList.contains('hidden')) {
         renderEngineModal(t);
       }
     });
 
     appRoot.querySelector('#btn-engine-info')?.addEventListener('click', () => {
       renderEngineModal(latestTelemetry);
-      modalEl.classList.remove('hidden');
+      engineModalEl.classList.remove('hidden');
     });
 
     appRoot.querySelector('#btn-close-modal')?.addEventListener('click', () => {
-      modalEl.classList.add('hidden');
+      engineModalEl.classList.add('hidden');
     });
 
     appRoot.querySelector('#btn-reverify-engine')?.addEventListener('click', () => {
@@ -271,14 +363,12 @@ function bootstrapApp(): void {
       startEngineWithIsolation(true);
     });
 
-    // Verify core UI landmarks mounted before signaling app readiness
     const hasBoard = Boolean(appRoot.querySelector('#analysis-board-container cg-board'));
     const hasNav = appRoot.querySelectorAll('.bottom-nav .nav-tab').length === 2;
     if (!hasBoard || !hasNav) {
       throw new Error('Core chess interface landmarks failed to mount.');
     }
 
-    // Signal readiness after the first visual paint, then start Stockfish asynchronously
     window.requestAnimationFrame(() => {
       win.__ASHLOK_APP_READY__ = true;
       win.__ASHLOK_BOOT_STATE__ = 'ready';

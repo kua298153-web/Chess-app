@@ -7,6 +7,7 @@ import { chessgroundDests } from 'chessops/compat';
 import { parseFen, makeFen, INITIAL_FEN } from 'chessops/fen';
 import { makeSanAndPlay } from 'chessops/san';
 import { makeUci, parseSquare, parseUci } from 'chessops/util';
+import { preferencesStore, type UserPreferences } from '../storage/preferences.ts';
 import type { Side } from '../types/chess.ts';
 
 export interface BoardMoveEvent {
@@ -16,13 +17,16 @@ export interface BoardMoveEvent {
   fenAfter: string;
 }
 
+export type DrawBrush = 'green' | 'red' | 'blue' | 'yellow';
+
 export interface BoardArrow {
   from: string;
-  to: string;
-  brush: 'green' | 'red' | 'blue' | 'yellow';
+  to?: string;
+  brush: DrawBrush;
 }
 
 export class BoardView {
+  private container: HTMLElement;
   private cg: Api;
   private currentFen = INITIAL_FEN;
   private orientation: Side = 'white';
@@ -34,8 +38,14 @@ export class BoardView {
     dest: Key;
     color: Side;
   } | null = null;
+  private annotationBrush: DrawBrush | null = null;
+  private touchAnnotateOrig: Key | null = null;
+  private userShapes: DrawShape[] = [];
+  private autoShapes: DrawShape[] = [];
+  private unsubscribePrefs?: () => void;
 
   constructor(container: HTMLElement, onMove?: (ev: BoardMoveEvent) => void) {
+    this.container = container;
     this.onMoveCallback = onMove;
 
     const boardEl = document.createElement('div');
@@ -46,11 +56,14 @@ export class BoardView {
     this.promoOverlay.className = 'promo-overlay hidden';
     container.appendChild(this.promoOverlay);
 
+    const prefs = preferencesStore.get();
+    this.applyThemeClasses(prefs);
+
     this.cg = Chessground(boardEl, {
       fen: INITIAL_FEN,
       orientation: 'white',
-      coordinates: true,
-      animation: { enabled: true, duration: 180 },
+      coordinates: prefs.showCoordinates,
+      animation: { enabled: true, duration: 200 },
       movable: {
         free: false,
         color: 'both',
@@ -73,8 +86,75 @@ export class BoardView {
       drawable: {
         enabled: true,
         visible: true,
+        eraseOnMovablePieceClick: false,
+        onChange: (shapes) => {
+          this.userShapes = shapes;
+        },
       },
     });
+
+    // Touch-friendly annotation brush support (tap two squares for arrow, double-tap square for circle)
+    boardEl.addEventListener('pointerdown', (ev) => {
+      if (!this.annotationBrush) return;
+      const key = this.cg.getKeyAtDomPos([ev.clientX, ev.clientY]);
+      if (!key) return;
+      ev.stopPropagation();
+      ev.preventDefault();
+      this.touchAnnotateOrig = key;
+    }, true);
+
+    boardEl.addEventListener('pointerup', (ev) => {
+      if (!this.annotationBrush || !this.touchAnnotateOrig) return;
+      const destKey = this.cg.getKeyAtDomPos([ev.clientX, ev.clientY]);
+      const origKey = this.touchAnnotateOrig;
+      this.touchAnnotateOrig = null;
+      if (!destKey) return;
+      ev.stopPropagation();
+      ev.preventDefault();
+
+      const brush = this.annotationBrush;
+      const targetDest = origKey === destKey ? undefined : destKey;
+      const idx = this.userShapes.findIndex(
+        (s) => s.orig === origKey && s.dest === targetDest && s.brush === brush
+      );
+      if (idx >= 0) {
+        this.userShapes.splice(idx, 1);
+      } else {
+        this.userShapes.push({ orig: origKey, dest: targetDest, brush });
+      }
+      this.cg.setShapes(this.userShapes);
+    }, true);
+
+    this.unsubscribePrefs = preferencesStore.subscribe((nextPrefs) => {
+      this.applyThemeClasses(nextPrefs);
+      this.cg.set({ coordinates: nextPrefs.showCoordinates });
+    });
+  }
+
+  private applyThemeClasses(prefs: UserPreferences): void {
+    const preserved = Array.from(this.container.classList).filter(
+      (c) => !c.startsWith('board-theme-') && !c.startsWith('piece-theme-')
+    );
+    this.container.className = [
+      ...preserved,
+      `board-theme-${prefs.boardTheme}`,
+      `piece-theme-${prefs.pieceTheme}`,
+    ].join(' ');
+  }
+
+  setAnnotationBrush(brush: DrawBrush | null): void {
+    this.annotationBrush = brush;
+    this.touchAnnotateOrig = null;
+    this.container.classList.toggle('annotation-mode', brush !== null);
+  }
+
+  getAnnotationBrush(): DrawBrush | null {
+    return this.annotationBrush;
+  }
+
+  clearDrawings(): void {
+    this.userShapes = [];
+    this.cg.setShapes([]);
   }
 
   setPosition(params: {
@@ -84,6 +164,7 @@ export class BoardView {
     orientation?: Side;
     arrows?: BoardArrow[];
   }): void {
+    const positionChanged = params.fen !== this.currentFen;
     this.currentFen = params.fen;
     if (params.orientation) this.orientation = params.orientation;
     if (params.interactiveColor !== undefined) {
@@ -119,11 +200,16 @@ export class BoardView {
       ];
     }
 
-    const shapes: DrawShape[] = (params.arrows ?? []).map((a) => ({
+    this.autoShapes = (params.arrows ?? []).map((a) => ({
       orig: a.from as Key,
-      dest: a.to as Key,
+      dest: a.to ? (a.to as Key) : undefined,
       brush: a.brush,
     }));
+
+    if (positionChanged) {
+      this.userShapes = [];
+      this.cg.setShapes([]);
+    }
 
     this.cg.set({
       fen: params.fen,
@@ -138,7 +224,16 @@ export class BoardView {
       },
     });
 
-    this.cg.setAutoShapes(shapes);
+    this.cg.setAutoShapes(this.autoShapes);
+  }
+
+  setArrows(arrows: BoardArrow[]): void {
+    this.autoShapes = arrows.map((a) => ({
+      orig: a.from as Key,
+      dest: a.to ? (a.to as Key) : undefined,
+      brush: a.brush,
+    }));
+    this.cg.setAutoShapes(this.autoShapes);
   }
 
   flip(): Side {
@@ -173,7 +268,6 @@ export class BoardView {
         (piece.color === 'black' && dest.endsWith('1')));
 
     if (isPromotion) {
-      // Check if legal with queen promotion
       const testPromo = parseUci(`${orig}${dest}q`);
       if (testPromo && pos.isLegal(testPromo)) {
         this.pendingPromotion = { orig, dest, color: pos.turn };
@@ -182,11 +276,9 @@ export class BoardView {
       }
     }
 
-    // Handle chessops castling representation when king drags to rook square or target square
     let moveUci = `${orig}${dest}`;
     let move = parseUci(moveUci);
     if ((!move || !pos.isLegal(move)) && piece?.role === 'king') {
-      // If Chessground mapped e1->g1 or e1->h1, try standard king dest
       if (orig === 'e1' && dest === 'g1') moveUci = 'e1h1';
       else if (orig === 'e1' && dest === 'c1') moveUci = 'e1a1';
       else if (orig === 'e8' && dest === 'g8') moveUci = 'e8h8';
@@ -195,7 +287,6 @@ export class BoardView {
     }
 
     if (!move || !pos.isLegal(move)) {
-      // Snap back to valid fen
       this.setPosition({ fen: this.currentFen });
       return;
     }
@@ -205,7 +296,6 @@ export class BoardView {
 
   private commitMove(pos: Chess, move: NonNullable<ReturnType<typeof parseUci>>): void {
     const fenBefore = this.currentFen;
-    // Normalize castling UCI to standard e1g1 / e1c1 for Stockfish & display
     const rawUci = makeUci(move);
     let normalizedUci = rawUci;
     const piece = 'from' in move ? pos.board.get(move.from) : undefined;
@@ -284,6 +374,7 @@ export class BoardView {
   }
 
   destroy(): void {
+    this.unsubscribePrefs?.();
     this.cg.destroy();
   }
 }

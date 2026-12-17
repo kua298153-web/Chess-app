@@ -308,6 +308,7 @@ export async function generateMoveExplanation(
   const explanation = buildEngineGroundedExplanation({
     node,
     bestLineBefore: bestLine,
+    playedLineBefore: playedLine,
     refutationLineAfter: refutationLine,
   });
 
