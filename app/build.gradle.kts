@@ -143,14 +143,36 @@ dependencies {
   // "ksp"(libs.moshi.kotlin.codegen)
 }
 
+val webDirFile = layout.projectDirectory.dir("../web").asFile
+val bundledIndexFile = layout.projectDirectory.file("src/main/assets/www/index.html")
 val bundledWasmFile = layout.projectDirectory.file("src/main/assets/www/engine/stockfish-19-single.wasm")
 val bundledJsFile = layout.projectDirectory.file("src/main/assets/www/engine/stockfish-19-single.js")
 
+val prepareWebAssetsIfMissing = tasks.register<Exec>("prepareWebAssetsIfMissing") {
+  workingDir = webDirFile
+  val indexOut = bundledIndexFile.asFile
+  val jsOut = bundledJsFile.asFile
+  val wasmOut = bundledWasmFile.asFile
+  val currentPath = System.getenv("PATH").orEmpty()
+  environment("PATH", "/usr/local/bin:$currentPath")
+  onlyIf {
+    !indexOut.exists() ||
+      !jsOut.exists() ||
+      jsOut.length() < 1000L ||
+      !wasmOut.exists() ||
+      wasmOut.length() != 99169054L
+  }
+  commandLine(
+    "sh",
+    "-c",
+    "if [ ! -f node_modules/stockfish/bin/stockfish-19-single.wasm ]; then npm ci; fi && npm run build",
+  )
+}
+
 tasks.register("verifyBundledStockfishWasm") {
+  dependsOn(prepareWebAssetsIfMissing)
   val wasmInput = bundledWasmFile.asFile
   val jsInput = bundledJsFile.asFile
-  inputs.file(wasmInput)
-  inputs.file(jsInput)
   doLast {
     if (!jsInput.exists() || jsInput.length() < 1000L) {
       throw GradleException("Missing or invalid Stockfish worker JS at: ${jsInput.absolutePath}")
@@ -186,4 +208,5 @@ tasks.register("verifyBundledStockfishWasm") {
 tasks.named("preBuild") {
   dependsOn("verifyBundledStockfishWasm")
 }
+
 
