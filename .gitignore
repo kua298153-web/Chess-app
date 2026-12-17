@@ -1,21 +1,39 @@
+# IDE & OS
 *.iml
-.gradle
-.kotlin
-/local.properties
+.DS_Store
 /.idea/caches
 /.idea/libraries
 /.idea/modules.xml
 /.idea/workspace.xml
 /.idea/navEditor.xml
 /.idea/assetWizardSettings.xml
-.DS_Store
-/build
-/captures
-.externalNativeBuild
-.cxx
-local.properties
-.env
-debug.keystore
+
+# Gradle, Kotlin & Android build outputs
+.gradle/
+.kotlin/
+/build/
+app/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
 .android-preview/
 .build-outputs/
+
+# Secrets, local properties & signing keystores
+/local.properties
+local.properties
+.env
+.env.*
+!.env.example
+debug.keystore
+*.keystore
+*.jks
+
+# Node dependencies & generated web / Stockfish WASM build outputs
+# (Reproduced from stockfish@19.0.2 via `npm --prefix web run build` or Gradle `prepareWebAssetsIfMissing`)
 web/node_modules/
+web/dist/
+web/public/engine/
+app/src/main/assets/www/
