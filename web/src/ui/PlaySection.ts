@@ -17,6 +17,8 @@ import {
   PLAY_STRENGTH_PRESETS,
   preferencesStore,
 } from '../storage/preferences.ts';
+import { MultiplayerClient } from '../multiplayer/MultiplayerClient.ts';
+import type { MultiplayerRoomState } from '../multiplayer/protocol.ts';
 import type {
   EngineEval,
   EngineTelemetry,
@@ -90,6 +92,8 @@ export class PlaySection {
   private engineThinking = false;
   private hintLoading = false;
   private thinkingAbort: AbortController | null = null;
+  private multiplayer = new MultiplayerClient();
+  private mpState: MultiplayerRoomState = this.multiplayer.getState();
 
   private evalBarEl!: HTMLElement;
   private evalFillEl!: HTMLElement;
@@ -107,6 +111,7 @@ export class PlaySection {
   private resignBtn!: HTMLButtonElement;
   private strengthSelectEl!: HTMLSelectElement;
   private evalToggleEl!: HTMLInputElement;
+  private mpStatusEl!: HTMLElement;
 
   constructor(
     root: HTMLElement,
@@ -192,6 +197,21 @@ export class PlaySection {
             <div class="section-label">Game Notation</div>
             <div class="play-moves-list" id="play-moves-list"></div>
           </div>
+
+          <details class="play-info-card mp-details-card">
+            <summary class="section-label" style="cursor: pointer;">Online Multiplayer Room (Optional WebSocket)</summary>
+            <div class="mp-card-body">
+              <div class="mp-status-line" id="mp-status-line">Offline mode · Local Stockfish active</div>
+              <div class="mp-input-grid">
+                <input type="url" id="mp-server-url" class="ashlok-input" placeholder="wss://your-chess-server.example/ws" />
+                <input type="text" id="mp-room-id" class="ashlok-input" placeholder="Room ID (optional)" />
+              </div>
+              <div class="pgn-actions-row">
+                <button type="button" class="pill-btn accent" id="mp-connect-btn">Connect / Match</button>
+                <button type="button" class="pill-btn ghost" id="mp-disconnect-btn">Leave</button>
+              </div>
+            </div>
+          </details>
         </div>
       </div>
     `;
@@ -215,6 +235,29 @@ export class PlaySection {
     this.resignBtn = this.root.querySelector('#play-resign')!;
     this.strengthSelectEl = this.root.querySelector('#play-strength-select')!;
     this.evalToggleEl = this.root.querySelector('#play-eval-toggle')!;
+    this.mpStatusEl = this.root.querySelector('#mp-status-line')!;
+
+    this.root.querySelector('#mp-connect-btn')?.addEventListener('click', () => {
+      const url = this.root.querySelector<HTMLInputElement>('#mp-server-url')?.value ?? '';
+      const room = this.root.querySelector<HTMLInputElement>('#mp-room-id')?.value ?? '';
+      this.multiplayer.connect(url, room || undefined);
+    });
+    this.root.querySelector('#mp-disconnect-btn')?.addEventListener('click', () => {
+      this.multiplayer.exitRoom();
+    });
+    this.multiplayer.subscribe((state) => {
+      this.mpState = state;
+      if (this.mpStatusEl) {
+        this.mpStatusEl.textContent = state.lastError
+          ? `${state.status.toUpperCase()} · ${state.lastError}`
+          : state.roomId
+            ? `${state.status.toUpperCase()} · Room ${state.roomId} (${state.playerColor ?? 'spectator'})`
+            : 'Offline mode · Local Stockfish active';
+      }
+      if (state.status === 'in_game' || state.status === 'ended') {
+        this.syncUi();
+      }
+    });
 
     this.playWhiteBtn.addEventListener('click', () => void this.startNewGame('white'));
     this.playBlackBtn.addEventListener('click', () => void this.startNewGame('black'));
@@ -393,6 +436,12 @@ export class PlaySection {
   }
 
   private async handlePlayerMove(ev: BoardMoveEvent): Promise<void> {
+    if (this.mpState.status === 'in_game') {
+      this.multiplayer.sendMove(ev.uci);
+      this.syncUi();
+      return;
+    }
+
     if (this.gameState.status !== 'active' || this.engineThinking) return;
 
     const updated = applyMoveToPlayRecord(this.gameState, ev.uci);

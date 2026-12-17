@@ -3,6 +3,7 @@ import { parseFen } from 'chessops/fen';
 import { parseUci } from 'chessops/util';
 import type {
   EngineEval,
+  EngineLine,
   GameAccuracySummary,
   MoveAnalysis,
   MoveClassification,
@@ -211,6 +212,9 @@ export function buildMoveAnalysis(params: {
   secondBestWdlMover?: WdlTriple;
   bestPvUci: string[];
   bestPvSan: string[];
+  multiPvLines?: EngineLine[];
+  multiPvRequested?: number;
+  fromCache?: boolean;
 }): MoveAnalysis {
   const bestWdlMover = params.bestWdlMover ?? evalToFallbackWdlMover(params.bestEvalWhite, params.mover);
   const playedWdlMover =
@@ -248,6 +252,8 @@ export function buildMoveAnalysis(params: {
     bestMoveSan: params.bestMoveSan,
     bestEvalWhite: params.bestEvalWhite,
     playedEvalWhite: params.playedEvalWhite,
+    evalBeforeWhite: params.bestEvalWhite,
+    evalAfterWhite: params.playedEvalWhite,
     bestWdlMover,
     playedWdlMover,
     expectedBest,
@@ -258,6 +264,9 @@ export function buildMoveAnalysis(params: {
     centipawnLoss,
     bestPvUci: params.bestPvUci,
     bestPvSan: params.bestPvSan,
+    multiPvLines: params.multiPvLines,
+    multiPvRequested: params.multiPvRequested,
+    fromCache: params.fromCache,
   };
 }
 

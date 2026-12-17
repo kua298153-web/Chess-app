@@ -238,6 +238,41 @@ export function createSampleMasterGame(): StoredGame {
   };
 }
 
+export function importFenText(fenInput: string, customTitle?: string): StoredGame {
+  const trimmed = fenInput.trim();
+  if (!trimmed) {
+    throw new Error('FEN string is empty.');
+  }
+  const setupRes = parseFen(trimmed);
+  if (setupRes.isErr) {
+    throw new Error('Invalid FEN syntax.');
+  }
+  const posRes = Chess.fromSetup(setupRes.value);
+  if (posRes.isErr) {
+    throw new Error(`Illegal chess position in FEN: ${posRes.error.message}`);
+  }
+
+  const normalizedFen = makeFen(posRes.value.toSetup());
+  const sideToMove = posRes.value.turn === 'white' ? 'White to move' : 'Black to move';
+
+  return {
+    id: nextId(),
+    title: customTitle?.trim() || `FEN Position (${sideToMove})`,
+    white: 'White',
+    black: 'Black',
+    event: 'FEN Position Analysis',
+    date: new Date().toISOString().slice(0, 10),
+    result: '*',
+    pgn: `[FEN "${normalizedFen}"]\n[SetUp "1"]\n\n*`,
+    initialFen: normalizedFen,
+    rootChildren: [],
+    analysisTargetDepth: 0,
+    analysisCompletedPlies: 0,
+    totalMainlinePlies: 0,
+    updatedAt: Date.now(),
+  };
+}
+
 export function recalcSummaryMetadata(game: StoredGame, summary: GameAccuracySummary): StoredGame {
   return {
     ...game,

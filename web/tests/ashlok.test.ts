@@ -51,6 +51,7 @@ class BundledStockfishHarness implements SearchEnginePort {
   private child: ReturnType<typeof spawn> | null = null;
   private listeners = new Set<(line: string) => void>();
   private queue: Promise<void> = Promise.resolve();
+  private pendingStopDrain: Promise<void> | null = null;
   public searchLog: Array<{ fen: string; depth: number; searchMoves?: string[] }> = [];
 
   async ensureReady(): Promise<void> {
@@ -104,12 +105,42 @@ class BundledStockfishHarness implements SearchEnginePort {
     });
   }
 
+  private postStopWithDrain(): Promise<void> {
+    if (this.pendingStopDrain) return this.pendingStopDrain;
+    const drain = new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        this.listeners.delete(handler);
+        if (this.pendingStopDrain === drain) this.pendingStopDrain = null;
+        resolve();
+      }, 2500);
+      const handler = (line: string) => {
+        if (line.startsWith('bestmove ')) {
+          clearTimeout(timer);
+          this.listeners.delete(handler);
+          if (this.pendingStopDrain === drain) this.pendingStopDrain = null;
+          resolve();
+        }
+      };
+      this.listeners.add(handler);
+      this.send('stop');
+    });
+    this.pendingStopDrain = drain;
+    return drain;
+  }
+
   searchFixed(fen: string, options: FixedSearchOptions): Promise<FixedSearchResult> {
     const task = async (): Promise<FixedSearchResult> => {
       if (options.signal?.aborted) {
         throw new DOMException('Aborted', 'AbortError');
       }
       await this.ensureReady();
+      if (this.pendingStopDrain) {
+        await this.pendingStopDrain;
+      }
+      await this.sendAndWait('isready', (l) => l === 'readyok');
+      if (options.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       const depth = options.depth ?? 10;
       const multiPv = options.multiPv ?? 1;
       const side: Side = fen.split(/\s+/)[1] === 'b' ? 'black' : 'white';
@@ -123,7 +154,7 @@ class BundledStockfishHarness implements SearchEnginePort {
           if (done) return;
           done = true;
           this.listeners.delete(handler);
-          this.send('stop');
+          void this.postStopWithDrain();
           reject(new DOMException('Aborted', 'AbortError'));
         };
         options.signal?.addEventListener('abort', onAbort, { once: true });
@@ -746,5 +777,296 @@ test('11. Play Engine rules support undo, castling, en passant, promotion, three
     await engine.close();
   }
 });
+
+test('12. MultiPV 1/2/3 storage, PositionAnalysisCache reuse, depth completion, and per-move history work end-to-end', async () => {
+  const { PositionAnalysisCache } = await import('../src/storage/analysisCache.ts');
+  const engine = new BundledStockfishHarness();
+  const cache = new PositionAnalysisCache();
+
+  try {
+    const game = importPgnText('1. e4 e5 2. Nf3 *')[0];
+    let updated: StoredGame = game;
+
+    // Pass 1: Depth 10 with MultiPV 3
+    await runProgressiveFullGameAnalysis(engine, updated, 10, new AbortController().signal, {
+      multiPv: 3,
+      cache,
+      onProgress: (g) => {
+        updated = g;
+      },
+      onComplete: (g) => {
+        updated = g;
+      },
+      onError: (e) => {
+        throw e;
+      },
+    });
+
+    const nodes = getMainlineNodes(updated.rootChildren);
+    assert.equal(nodes[0].analysis?.depth, 10);
+    assert.equal(nodes[0].analysis?.multiPvRequested, 3);
+    assert.ok((nodes[0].analysis?.multiPvLines?.length ?? 0) >= 2, 'Expected MultiPV lines stored');
+    assert.ok(nodes[0].analysis?.evalBeforeWhite, 'Expected evalBeforeWhite stored');
+    assert.ok(nodes[0].analysis?.evalAfterWhite, 'Expected evalAfterWhite stored');
+    assert.equal(nodes[0].analysisHistory?.length, 1);
+
+    // Re-importing the exact same game at Depth 10 MUST hit cache without invoking Stockfish search!
+    const duplicate = importPgnText('1. e4 e5 2. Nf3 *')[0];
+    engine.searchLog = [];
+    let cachedResultGame: StoredGame = duplicate;
+    await runProgressiveFullGameAnalysis(engine, duplicate, 10, new AbortController().signal, {
+      multiPv: 3,
+      cache,
+      onProgress: (g) => {
+        cachedResultGame = g;
+      },
+      onComplete: (g) => {
+        cachedResultGame = g;
+      },
+      onError: (e) => {
+        throw e;
+      },
+    });
+    assert.equal(engine.searchLog.length, 0, 'Duplicate game at covered depth/MultiPV must reuse cache');
+    const cachedNodes = getMainlineNodes(cachedResultGame.rootChildren);
+    assert.equal(cachedNodes[0].analysis?.fromCache, true);
+    assert.ok(cache.getStats().hits >= 3);
+
+    // Upgrading original game from d10 -> d14 appends d14 snapshot to analysisHistory
+    engine.searchLog = [];
+    await runProgressiveFullGameAnalysis(engine, updated, 14, new AbortController().signal, {
+      multiPv: 3,
+      cache,
+      onProgress: (g) => {
+        updated = g;
+      },
+      onComplete: (g) => {
+        updated = g;
+      },
+      onError: (e) => {
+        throw e;
+      },
+    });
+    assert.ok(
+      engine.searchLog.some((e) => e.depth === 14),
+      'Upgrading d10 -> d14 must run depth 14 search'
+    );
+    assert.equal(nodes[0].analysis?.depth, 14);
+    assert.equal(nodes[0].analysisHistory?.length, 2, 'Per-move history should record d10 and d14');
+    assert.deepEqual(
+      nodes[0].analysisHistory?.map((h) => h.depth),
+      [10, 14]
+    );
+  } finally {
+    await engine.close();
+  }
+});
+
+test('13. Chesserly-style Game Report computes phases, piece stats, key moments, and non-fabricated ratings', async () => {
+  const { computeGameReport } = await import('../src/analysis/report.ts');
+
+  // Empty / unanalyzed report must return null estimatedRating (never fabricated!)
+  const unanalyzed = importPgnText('1. e4 e5 2. Nf3 Nc6 *')[0];
+  const unanalyzedReport = computeGameReport(getMainlineNodes(unanalyzed.rootChildren), 14);
+  assert.equal(unanalyzedReport.summary.analyzedMoves, 0);
+  assert.equal(unanalyzedReport.white.estimatedRating, null);
+  assert.equal(unanalyzedReport.black.estimatedRating, null);
+  assert.equal(unanalyzedReport.keyMoments.length, 0);
+
+  // Analyzed Fool's Mate game produces real White/Black report metrics, Blunder key moment, and Piece stats
+  const engine = new BundledStockfishHarness();
+  const { PositionAnalysisCache } = await import('../src/storage/analysisCache.ts');
+  const cache = new PositionAnalysisCache();
+  try {
+    let fools = importPgnText('1. f3 e5 2. g4 Qh4# 0-1')[0];
+    await runProgressiveFullGameAnalysis(engine, fools, 12, new AbortController().signal, {
+      multiPv: 3,
+      progressive: false,
+      cache,
+      onProgress: (g) => {
+        fools = g;
+      },
+      onComplete: (g) => {
+        fools = g;
+      },
+      onError: (e) => {
+        throw e;
+      },
+    });
+
+    const report = computeGameReport(getMainlineNodes(fools.rootChildren), 12);
+    assert.equal(report.summary.analyzedMoves, 4);
+    assert.ok(report.white.accuracy !== null && report.black.accuracy !== null);
+    assert.ok(report.black.accuracy! > report.white.accuracy!);
+    assert.ok(report.white.estimatedRating !== null && report.black.estimatedRating !== null);
+    assert.ok(report.black.estimatedRating! > report.white.estimatedRating!);
+    assert.ok(report.white.phases.opening.moves === 2);
+    assert.ok(report.biggestMistakes.length >= 1, 'Expected g4 blunder in biggest mistakes');
+    assert.equal(report.biggestMistakes[0].san, 'g4');
+    assert.equal(report.biggestMistakes[0].classification, 'blunder');
+    const pawnPiece = report.piecePerformance.find((p) => p.role === 'pawn');
+    assert.equal(pawnPiece?.whiteMoves, 2);
+  } finally {
+    await engine.close();
+  }
+});
+
+test('14. Eval graph handles mates & partial analysis; FEN import & Explorer offline fallback work', async () => {
+  const { buildEvaluationGraphPoints } = await import('../src/ui/GraphsView.ts');
+  const { importFenText } = await import('../src/analysis/pgnService.ts');
+  const { lookupOpeningExplorer } = await import('../src/analysis/explorer.ts');
+
+  const partialGame = importPgnText('1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7# 1-0')[0];
+  const nodes = getMainlineNodes(partialGame.rootChildren);
+
+  // Assign real analysis on node 0 (cp) and node 6 (mate), leave middle unanalyzed
+  nodes[0].analysis = buildMoveAnalysis({
+    depth: 14,
+    provisional: false,
+    fenBefore: nodes[0].fenBefore,
+    fenAfter: nodes[0].fenAfter,
+    mover: 'white',
+    playedUci: nodes[0].uci,
+    bestMoveUci: 'e2e4',
+    bestMoveSan: 'e4',
+    bestEvalWhite: { type: 'cp', value: 30 },
+    playedEvalWhite: { type: 'cp', value: 30 },
+    bestPvUci: ['e2e4'],
+    bestPvSan: ['e4'],
+  });
+  nodes[6].analysis = buildMoveAnalysis({
+    depth: 14,
+    provisional: false,
+    fenBefore: nodes[6].fenBefore,
+    fenAfter: nodes[6].fenAfter,
+    mover: 'white',
+    playedUci: nodes[6].uci,
+    bestMoveUci: 'h5f7',
+    bestMoveSan: 'Qxf7#',
+    bestEvalWhite: { type: 'mate', value: 1 },
+    playedEvalWhite: { type: 'mate', value: 1 },
+    bestPvUci: ['h5f7'],
+    bestPvSan: ['Qxf7#'],
+  });
+
+  const graphPoints = buildEvaluationGraphPoints(nodes);
+  assert.equal(graphPoints.length, 2, 'Incomplete nodes should be omitted rather than zero-filled');
+  assert.equal(graphPoints[1].isMate, true);
+  assert.equal(graphPoints[1].clampedCp, 1500);
+  assert.equal(graphPoints[1].evalLabel, 'M1');
+
+  // FEN import validation
+  const customFen = 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3';
+  const importedFenGame = importFenText(customFen);
+  assert.equal(importedFenGame.initialFen, customFen);
+  assert.throws(() => importFenText('not a valid fen'), /Invalid FEN/);
+
+  // Local opening explorer offline lookup + online fallback when network fails
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => {
+      throw new Error('Offline simulated');
+    }) as typeof fetch;
+    const res = await lookupOpeningExplorer({
+      initialFen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+      currentFen: 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1',
+      pathNodes: [],
+      useOnline: true,
+      db: 'masters',
+    });
+    assert.equal(res.source, 'local');
+    assert.equal(res.offlineFallback, true);
+    assert.ok(res.candidates.some((c) => c.san === 'e5'));
+    assert.ok(res.candidates.some((c) => c.san === 'c5'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('15. Decoupled Multiplayer protocol handles rooms, move validation, authoritative sync, and reconnect backoff', async () => {
+  const {
+    MULTIPLAYER_MSG,
+    computeReconnectDelayMs,
+    createInitialMultiplayerState,
+    reduceMultiplayerServerMessage,
+    validateAndApplyMultiplayerMove,
+  } = await import('../src/multiplayer/protocol.ts');
+  const { MultiplayerClient } = await import('../src/multiplayer/MultiplayerClient.ts');
+
+  let state = createInitialMultiplayerState('player-white');
+  state = reduceMultiplayerServerMessage(state, {
+    type: MULTIPLAYER_MSG.GAME_ADDED,
+    gameId: 'room-42',
+  });
+  assert.equal(state.status, 'waiting_for_opponent');
+  assert.equal(state.roomId, 'room-42');
+
+  state = reduceMultiplayerServerMessage(state, {
+    type: MULTIPLAYER_MSG.INIT_GAME,
+    payload: {
+      gameId: 'room-42',
+      whitePlayer: { id: 'player-white', name: 'Ashlok' },
+      blackPlayer: { id: 'player-black', name: 'Opponent' },
+      fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+      moves: [],
+    },
+  });
+  assert.equal(state.status, 'in_game');
+  assert.equal(state.playerColor, 'white');
+
+  // Authoritative move validation & server move broadcast
+  assert.equal(validateAndApplyMultiplayerMove(state.fen, { from: 'e2', to: 'e5' }), null);
+  const validMove = validateAndApplyMultiplayerMove(state.fen, { from: 'e2', to: 'e4' });
+  assert.equal(validMove?.san, 'e4');
+
+  state = reduceMultiplayerServerMessage(state, {
+    type: MULTIPLAYER_MSG.MOVE,
+    payload: { move: { from: 'e2', to: 'e4' }, player1TimeConsumed: 1500, player2TimeConsumed: 0 },
+  });
+  assert.deepEqual(state.movesSan, ['e4']);
+  assert.equal(state.whiteTimeMs, 1500);
+
+  // Bounded exponential backoff
+  assert.equal(computeReconnectDelayMs(0), 1000);
+  assert.equal(computeReconnectDelayMs(1), 2000);
+  assert.equal(computeReconnectDelayMs(5), 16000);
+
+  // Client rejects invalid WebSocket scheme cleanly
+  const client = new MultiplayerClient('p1');
+  client.connect('http://invalid-scheme.example');
+  assert.equal(client.getState().status, 'error');
+  assert.equal(client.sendMove('e2e4'), false);
+});
+
+test('16. AndroidManifest declares INTERNET for optional online features and Stockfish search cancellation recovers cleanly', async () => {
+  const manifestPath = path.resolve(__dirname, '../../app/src/main/AndroidManifest.xml');
+  const manifest = fs.readFileSync(manifestPath, 'utf8');
+  assert.ok(manifest.includes('android.permission.INTERNET'));
+  assert.ok(manifest.includes('android.permission.ACCESS_NETWORK_STATE'));
+
+  const engine = new BundledStockfishHarness();
+  try {
+    await engine.ensureReady();
+    const startFen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+    const abortCtrl = new AbortController();
+    const pendingSearch = engine.searchFixed(startFen, {
+      depth: 22,
+      multiPv: 3,
+      signal: abortCtrl.signal,
+    });
+    setTimeout(() => abortCtrl.abort(), 120);
+    await assert.rejects(() => pendingSearch, (err: Error) => err.name === 'AbortError');
+
+    // Engine queue remains healthy after cancellation
+    const followUp = await engine.searchFixed('6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1', {
+      depth: 8,
+      multiPv: 1,
+    });
+    assert.equal(followUp.bestmove, 'd1d8');
+  } finally {
+    await engine.close();
+  }
+});
+
 
 

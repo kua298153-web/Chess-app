@@ -154,17 +154,31 @@ interface CompiledEntry {
   plyCount: number;
 }
 
+interface BookTransition {
+  uci: string;
+  san: string;
+  weight: number;
+  openingLabel: string;
+}
+
 function normalizeFenKey(fen: string): string {
   // Position + turn + castling rights for transposition recognition
   return fen.split(/\s+/).slice(0, 3).join(' ');
 }
 
 let cachedIndex: Map<string, CompiledEntry> | null = null;
+let cachedTransitions: Map<string, Map<string, BookTransition>> | null = null;
 
-function getOpeningIndex(): Map<string, CompiledEntry> {
-  if (cachedIndex) return cachedIndex;
+function buildOpeningBookMaps(): {
+  index: Map<string, CompiledEntry>;
+  transitions: Map<string, Map<string, BookTransition>>;
+} {
+  if (cachedIndex && cachedTransitions) {
+    return { index: cachedIndex, transitions: cachedTransitions };
+  }
 
   const map = new Map<string, CompiledEntry>();
+  const transitions = new Map<string, Map<string, BookTransition>>();
   const startSetup = parseFen(INITIAL_FEN).unwrap();
 
   for (const raw of CANONICAL_OPENINGS) {
@@ -175,15 +189,39 @@ function getOpeningIndex(): Map<string, CompiledEntry> {
       .split(/\s+/)
       .filter(Boolean);
 
+    const label = raw.variation
+      ? `${raw.eco} ${raw.name}: ${raw.variation}`
+      : `${raw.eco} ${raw.name}`;
+
     let plies = 0;
     let ok = true;
-    for (const san of tokens) {
-      const m = parseSan(pos, san);
+    for (const sanToken of tokens) {
+      const m = parseSan(pos, sanToken);
       if (!m || !pos.isLegal(m)) {
         ok = false;
         break;
       }
-      makeSanAndPlay(pos, m);
+      const beforeKey = normalizeFenKey(makeFen(pos.toSetup()));
+      const san = makeSanAndPlay(pos, m);
+      const uci =
+        'from' in m
+          ? `${String.fromCharCode(97 + (m.from % 8))}${Math.floor(m.from / 8) + 1}${String.fromCharCode(
+              97 + (m.to % 8)
+            )}${Math.floor(m.to / 8) + 1}${m.promotion ? m.promotion[0] : ''}`
+          : '';
+      if (uci) {
+        let edges = transitions.get(beforeKey);
+        if (!edges) {
+          edges = new Map<string, BookTransition>();
+          transitions.set(beforeKey, edges);
+        }
+        const prev = edges.get(uci);
+        if (prev) {
+          prev.weight += 1;
+        } else {
+          edges.set(uci, { uci, san, weight: 1, openingLabel: label });
+        }
+      }
       plies++;
     }
 
@@ -202,7 +240,39 @@ function getOpeningIndex(): Map<string, CompiledEntry> {
   }
 
   cachedIndex = map;
-  return map;
+  cachedTransitions = transitions;
+  return { index: map, transitions };
+}
+
+function getOpeningIndex(): Map<string, CompiledEntry> {
+  return buildOpeningBookMaps().index;
+}
+
+/**
+ * Returns offline local opening-book candidate continuations for any reachable ECO position.
+ */
+export function getLocalBookMoves(fen: string): Array<{
+  uci: string;
+  san: string;
+  weight: number;
+  openingLabel: string;
+}> {
+  const { transitions } = buildOpeningBookMaps();
+  const edges = transitions.get(normalizeFenKey(fen));
+  if (!edges) return [];
+  return Array.from(edges.values()).sort((a, b) => b.weight - a.weight || a.san.localeCompare(b.san));
+}
+
+export function detectOpeningByFen(fen: string): OpeningInfo | null {
+  const { index } = buildOpeningBookMaps();
+  const hit = index.get(normalizeFenKey(fen));
+  if (!hit) return null;
+  return {
+    eco: hit.eco,
+    name: hit.name,
+    variation: hit.variation,
+    matchedPly: hit.plyCount,
+  };
 }
 
 /**

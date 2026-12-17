@@ -84,6 +84,7 @@ export class EngineManager {
 
   private queue: Promise<void> = Promise.resolve();
   private activeSearchStopper: (() => void) | null = null;
+  private pendingStopDrain: Promise<void> | null = null;
   private activeMode: 'idle' | 'infinite' | 'fixed' | 'play' = 'idle';
 
   subscribe(listener: TelemetryListener): () => void {
@@ -335,6 +336,41 @@ export class EngineManager {
     });
   }
 
+  private postStopWithDrain(): Promise<void> {
+    if (!this.worker) return Promise.resolve();
+    if (this.pendingStopDrain) return this.pendingStopDrain;
+
+    const drain = new Promise<void>((resolve) => {
+      const timer = window.setTimeout(() => {
+        this.rawMessageListeners.delete(handler);
+        if (this.pendingStopDrain === drain) this.pendingStopDrain = null;
+        resolve();
+      }, 2500);
+
+      const handler = (line: string) => {
+        if (line.startsWith('bestmove ')) {
+          window.clearTimeout(timer);
+          this.rawMessageListeners.delete(handler);
+          if (this.pendingStopDrain === drain) this.pendingStopDrain = null;
+          resolve();
+        }
+      };
+
+      this.rawMessageListeners.add(handler);
+      try {
+        this.postCommand('stop');
+      } catch {
+        window.clearTimeout(timer);
+        this.rawMessageListeners.delete(handler);
+        if (this.pendingStopDrain === drain) this.pendingStopDrain = null;
+        resolve();
+      }
+    });
+
+    this.pendingStopDrain = drain;
+    return drain;
+  }
+
   async stopActiveSearch(): Promise<void> {
     if (this.activeSearchStopper) {
       const stopper = this.activeSearchStopper;
@@ -342,6 +378,9 @@ export class EngineManager {
       stopper();
     }
     this.activeMode = 'idle';
+    if (this.pendingStopDrain) {
+      await this.pendingStopDrain;
+    }
     if (this.worker && this.telemetry.status !== 'error') {
       try {
         await this.sendAndWait('isready', (line) => line === 'readyok', 5000);
@@ -431,11 +470,7 @@ export class EngineManager {
 
     this.activeSearchStopper = () => {
       this.rawMessageListeners.delete(handler);
-      try {
-        this.postCommand('stop');
-      } catch {
-        // noop
-      }
+      void this.postStopWithDrain();
       this.activeMode = 'idle';
       this.updateTelemetry({ status: 'ready' });
     };
@@ -460,6 +495,9 @@ export class EngineManager {
       }
       await this.ensureReady();
       await this.stopActiveSearch();
+      if (options.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
 
       const sideToMove = getSideFromFen(fen);
       const multiPv = options.multiPv ?? 1;
@@ -488,12 +526,8 @@ export class EngineManager {
         const stopSelf = () => {
           if (finished) return;
           finished = true;
-          try {
-            this.postCommand('stop');
-          } catch {
-            // noop
-          }
           cleanup();
+          void this.postStopWithDrain();
           reject(new DOMException('Aborted', 'AbortError'));
         };
 

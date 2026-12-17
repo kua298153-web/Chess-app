@@ -133,6 +133,21 @@ export interface MoveExplanation {
   startFenAfter: string;
 }
 
+export interface MoveAnalysisSnapshot {
+  depth: number;
+  multiPv: number;
+  bestMoveUci: string;
+  bestMoveSan: string;
+  bestEvalWhite: EngineEval;
+  playedEvalWhite: EngineEval;
+  classification: MoveClassification;
+  accuracy: number;
+  centipawnLoss: number;
+  multiPvLines: EngineLine[];
+  timestamp: number;
+  fromCache?: boolean;
+}
+
 export interface MoveAnalysis {
   depth: number;
   provisional: boolean;
@@ -140,6 +155,8 @@ export interface MoveAnalysis {
   bestMoveSan: string;
   bestEvalWhite: EngineEval;
   playedEvalWhite: EngineEval;
+  evalBeforeWhite?: EngineEval;
+  evalAfterWhite?: EngineEval;
   bestWdlMover: WdlTriple;
   playedWdlMover: WdlTriple;
   expectedBest: number;
@@ -150,6 +167,9 @@ export interface MoveAnalysis {
   centipawnLoss: number;
   bestPvUci: string[];
   bestPvSan: string[];
+  multiPvLines?: EngineLine[];
+  multiPvRequested?: number;
+  fromCache?: boolean;
   explanation?: MoveExplanation;
 }
 
@@ -167,6 +187,81 @@ export interface MoveNode {
   children: MoveNode[];
   parentId: string | null;
   analysis?: MoveAnalysis;
+  analysisHistory?: MoveAnalysisSnapshot[];
+}
+
+export interface CachedPositionAnalysis {
+  cacheKey: string;
+  fenKey: string;
+  searchMoveUci: string;
+  depth: number;
+  multiPv: number;
+  bestmove: string;
+  lines: EngineLine[];
+  updatedAt: number;
+}
+
+export type GamePhase = 'opening' | 'middlegame' | 'endgame';
+
+export type PieceRole = 'pawn' | 'knight' | 'bishop' | 'rook' | 'queen' | 'king';
+
+export interface PhaseSideMetrics {
+  accuracy: number | null;
+  moves: number;
+  avgCpLoss: number;
+}
+
+export interface PiecePerformanceEntry {
+  role: PieceRole;
+  label: string;
+  whiteMoves: number;
+  whiteAccuracy: number | null;
+  whiteMistakes: number;
+  blackMoves: number;
+  blackAccuracy: number | null;
+  blackMistakes: number;
+}
+
+export interface KeyMoment {
+  nodeId: string;
+  ply: number;
+  moveNumber: number;
+  side: Side;
+  san: string;
+  bestMoveSan: string;
+  classification: MoveClassification;
+  accuracy: number;
+  centipawnLoss: number;
+  expectedSwingPct: number;
+  evalBefore: EngineEval;
+  evalAfter: EngineEval;
+  reason: string;
+}
+
+export interface SideReportMetrics {
+  accuracy: number | null;
+  analyzedMoves: number;
+  avgCpLoss: number;
+  checks: number;
+  captures: number;
+  criticalErrors: number;
+  tacticalFinds: number;
+  estimatedRating: number | null;
+  phases: Record<GamePhase, PhaseSideMetrics>;
+}
+
+export interface GameReportData {
+  summary: GameAccuracySummary;
+  white: SideReportMetrics;
+  black: SideReportMetrics;
+  piecePerformance: PiecePerformanceEntry[];
+  keyMoments: KeyMoment[];
+  biggestMistakes: KeyMoment[];
+  bestMoments: KeyMoment[];
+  phaseRanges: {
+    openingEndPly: number;
+    endgameStartPly: number | null;
+  };
 }
 
 export interface GameAccuracySummary {
@@ -212,3 +307,24 @@ export interface PlayGameRecord {
   reason: string;
   updatedAt: number;
 }
+
+export interface BookMoveCandidate {
+  uci: string;
+  san: string;
+  whiteWins: number;
+  draws: number;
+  blackWins: number;
+  totalGames: number;
+  source: 'local' | 'lichess';
+  openingLabel?: string;
+}
+
+export interface ExplorerLookupResult {
+  source: 'local' | 'lichess';
+  opening: OpeningInfo | null;
+  candidates: BookMoveCandidate[];
+  totalGames: number;
+  offlineFallback: boolean;
+  note?: string;
+}
+
