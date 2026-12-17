@@ -74,6 +74,7 @@ export class PlaySection {
     this.engine = engine;
     this.onSendToAnalysis = onSendToAnalysis;
     this.renderShell();
+    this.syncUi();
     void this.restoreState();
   }
 
@@ -147,11 +148,15 @@ export class PlaySection {
   }
 
   private async restoreState(): Promise<void> {
-    const saved = await loadPlayStateFromDb();
-    if (saved) {
-      this.gameState = saved;
+    try {
+      const saved = await loadPlayStateFromDb();
+      if (saved) {
+        this.gameState = saved;
+        this.syncUi();
+      }
+    } catch (err) {
+      console.warn('[PlaySection] IndexedDB unavailable, using in-memory play state:', err);
     }
-    this.syncUi();
     this.maybeTriggerEngineTurn();
   }
 
@@ -175,7 +180,11 @@ export class PlaySection {
       this.thinkingAbort = null;
       this.engineThinking = false;
     }
-    await this.engine.newGame();
+    try {
+      await this.engine.newGame();
+    } catch (err) {
+      this.telemetryEl.textContent = err instanceof Error ? err.message : 'Engine unavailable';
+    }
 
     this.gameState = {
       id: 'current_play_game',

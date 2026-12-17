@@ -110,15 +110,18 @@ export class EngineManager {
       return this.initPromise;
     }
 
-    if (forceReverify && this.worker) {
-      await this.stopActiveSearch();
-      this.worker.terminate();
-      this.worker = null;
+    if (forceReverify || this.telemetry.status === 'error') {
+      if (this.worker) {
+        await this.stopActiveSearch();
+        this.worker.terminate();
+        this.worker = null;
+      }
       this.initPromise = null;
     }
 
-    this.initPromise = this.bootstrapEngine();
-    return this.initPromise;
+    const promise = this.bootstrapEngine();
+    this.initPromise = promise;
+    return promise;
   }
 
   private async verifyAndCacheEngineFiles(forceReverify = false): Promise<boolean> {
@@ -132,37 +135,26 @@ export class EngineManager {
     let cachedOffline = false;
     let verifiedBytes = 0;
 
+    // Fetch JS worker script first (small ~28KB check)
+    const jsResp = await fetch(ENGINE_JS_PATH, { cache: 'no-store' });
+    if (!jsResp.ok) {
+      throw new Error(`Engine worker JS missing or unreadable (HTTP ${jsResp.status})`);
+    }
+
     if ('caches' in window && !forceReverify) {
       try {
         const cache = await caches.open(ENGINE_CACHE_NAME);
-        const cachedWasm = await cache.match(ENGINE_WASM_PATH);
-        const cachedJs = await cache.match(ENGINE_JS_PATH);
-        if (cachedWasm && cachedJs) {
-          const lenHeader = Number(cachedWasm.headers.get('content-length') ?? 0);
-          if (lenHeader === EXPECTED_WASM_BYTES) {
-            this.updateTelemetry({
-              status: 'verifying',
-              downloadProgress: 1,
-              wasmBytes: lenHeader,
-              cachedOffline: true,
-            });
-            return true;
-          }
-        }
+        await cache.put(ENGINE_JS_PATH, jsResp.clone());
       } catch {
-        // Proceed to live stream verification
+        // Cache Storage optional when serving directly from bundled APK assets
       }
     }
 
-    // Fetch JS + WASM and verify WASM magic bytes (00 61 73 6d) + exact 99,169,054-byte size
-    const jsResp = await fetch(ENGINE_JS_PATH, { cache: 'no-store' });
-    if (!jsResp.ok) {
-      throw new Error(`Engine worker JS missing or unreadable (${jsResp.status})`);
-    }
-
+    // Stream Stockfish 19 WASM once to verify 0061736d magic + exact 99,169,054 byte size
+    // without triggering a duplicate 99MB memory allocation via cache.add().
     const wasmResp = await fetch(ENGINE_WASM_PATH, { cache: 'no-store' });
     if (!wasmResp.ok || !wasmResp.body) {
-      throw new Error(`Engine WASM binary missing or unreadable (${wasmResp.status})`);
+      throw new Error(`Engine WASM binary missing or unreadable (HTTP ${wasmResp.status})`);
     }
 
     const reader = wasmResp.body.getReader();
@@ -170,25 +162,29 @@ export class EngineManager {
     let firstChunkMagicOk = false;
     let checkedMagic = false;
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        if (!checkedMagic && value.length >= 4) {
-          checkedMagic = true;
-          firstChunkMagicOk =
-            value[0] === 0x00 &&
-            value[1] === 0x61 &&
-            value[2] === 0x73 &&
-            value[3] === 0x6d;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          if (!checkedMagic && value.length >= 4) {
+            checkedMagic = true;
+            firstChunkMagicOk =
+              value[0] === 0x00 &&
+              value[1] === 0x61 &&
+              value[2] === 0x73 &&
+              value[3] === 0x6d;
+          }
+          received += value.byteLength;
+          this.updateTelemetry({
+            status: 'downloading',
+            wasmBytes: received,
+            downloadProgress: Math.min(0.99, received / EXPECTED_WASM_BYTES),
+          });
         }
-        received += value.byteLength;
-        this.updateTelemetry({
-          status: 'downloading',
-          wasmBytes: received,
-          downloadProgress: Math.min(0.99, received / EXPECTED_WASM_BYTES),
-        });
       }
+    } finally {
+      reader.releaseLock();
     }
 
     if (!firstChunkMagicOk || received !== EXPECTED_WASM_BYTES) {
@@ -198,25 +194,10 @@ export class EngineManager {
     }
 
     verifiedBytes = received;
+    cachedOffline = window.location.hostname === 'appassets.androidplatform.net';
+
     this.updateTelemetry({
       status: 'verifying',
-      wasmBytes: verifiedBytes,
-      downloadProgress: 1,
-    });
-
-    if ('caches' in window) {
-      try {
-        const cache = await caches.open(ENGINE_CACHE_NAME);
-        await cache.put(ENGINE_JS_PATH, jsResp.clone());
-        await cache.add(ENGINE_WASM_PATH);
-        cachedOffline = true;
-      } catch {
-        // Bundled APK asset already provides offline availability if Cache Storage quota rejects 99MB
-        cachedOffline = true;
-      }
-    }
-
-    this.updateTelemetry({
       wasmBytes: verifiedBytes,
       cachedOffline,
       downloadProgress: 1,
@@ -225,7 +206,12 @@ export class EngineManager {
   }
 
   private async bootstrapEngine(): Promise<void> {
+    let worker: Worker | null = null;
     try {
+      if (typeof Worker === 'undefined') {
+        throw new Error('Web Workers are unavailable in this browser/WebView environment.');
+      }
+
       const cachedOffline = await this.verifyAndCacheEngineFiles(false);
 
       this.updateTelemetry({
@@ -235,7 +221,9 @@ export class EngineManager {
 
       const workerUrl = new URL(ENGINE_JS_PATH, window.location.href).href;
       const wasmUrl = new URL(ENGINE_WASM_PATH, window.location.href).href;
-      const worker = new Worker(`${workerUrl}#${encodeURIComponent(wasmUrl)}`);
+      worker = new Worker(`${workerUrl}#${encodeURIComponent(wasmUrl)}`);
+
+      let workerReject: ((err: Error) => void) | null = null;
 
       worker.onmessage = (event: MessageEvent) => {
         const data = typeof event.data === 'string' ? event.data : String(event.data ?? '');
@@ -249,9 +237,12 @@ export class EngineManager {
       };
 
       worker.onerror = (event) => {
+        const errMsg = event.message || 'Stockfish Web Worker failed to initialize';
+        console.error('[EngineManager] Worker error:', errMsg, event.filename, event.lineno);
+        workerReject?.(new Error(errMsg));
         this.updateTelemetry({
           status: 'error',
-          errorMessage: event.message || 'Stockfish Web Worker error',
+          errorMessage: errMsg,
         });
       };
 
@@ -259,24 +250,32 @@ export class EngineManager {
 
       // Handshake: uci -> uciok -> configure full strength & WDL -> isready -> readyok
       let detectedName = 'Stockfish 19';
-      await this.sendAndWait(
-        'uci',
-        (line) => {
-          if (line.startsWith('id name ')) {
-            detectedName = line.slice('id name '.length).trim();
-          }
-          return line === 'uciok';
-        },
-        20000
-      );
+      await Promise.race([
+        (async () => {
+          await this.sendAndWait(
+            'uci',
+            (line) => {
+              if (line.startsWith('id name ')) {
+                detectedName = line.slice('id name '.length).trim();
+              }
+              return line === 'uciok';
+            },
+            25000
+          );
 
-      this.postCommand('setoption name Skill Level value 20');
-      this.postCommand('setoption name UCI_LimitStrength value false');
-      this.postCommand('setoption name UCI_ShowWDL value true');
-      this.postCommand('setoption name Hash value 32');
-      this.postCommand('setoption name MultiPV value 3');
+          this.postCommand('setoption name Skill Level value 20');
+          this.postCommand('setoption name UCI_LimitStrength value false');
+          this.postCommand('setoption name UCI_ShowWDL value true');
+          this.postCommand('setoption name Hash value 32');
+          this.postCommand('setoption name MultiPV value 3');
 
-      await this.sendAndWait('isready', (line) => line === 'readyok', 20000);
+          await this.sendAndWait('isready', (line) => line === 'readyok', 25000);
+        })(),
+        new Promise<never>((_, reject) => {
+          workerReject = reject;
+        }),
+      ]);
+      workerReject = null;
 
       this.updateTelemetry({
         status: 'ready',
@@ -284,9 +283,17 @@ export class EngineManager {
         cachedOffline,
         wasmBytes: this.telemetry.wasmBytes || EXPECTED_WASM_BYTES,
         downloadProgress: 1,
+        errorMessage: undefined,
       });
     } catch (err) {
+      if (worker) {
+        worker.terminate();
+      }
+      if (this.worker === worker) {
+        this.worker = null;
+      }
       const message = err instanceof Error ? err.message : 'Failed to initialize Stockfish 19';
+      console.error('[EngineManager] Engine initialization failed:', message);
       this.updateTelemetry({
         status: 'error',
         errorMessage: message,
@@ -394,7 +401,6 @@ export class EngineManager {
       if (line.startsWith('info ')) {
         const parsed = parseUciInfoLine(line, sideToMove);
         if (!parsed) return;
-        // Prefer exact scores over bounds when depth matches
         const existing = linesMap.get(parsed.multipv);
         if (parsed.bound && existing && existing.depth >= parsed.depth) {
           return;

@@ -1,4 +1,4 @@
-const APP_CACHE = 'ashlok-app-v1';
+const APP_CACHE = 'ashlok-app-v2';
 const ENGINE_CACHE = 'ashlok-engine-v1';
 
 self.addEventListener('install', (event) => {
@@ -28,29 +28,42 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+
   const isEngine = url.pathname.includes('/engine/stockfish-19-single');
 
   event.respondWith(
     (async () => {
-      const targetCacheName = isEngine ? ENGINE_CACHE : APP_CACHE;
-      const cache = await caches.open(targetCacheName);
-      const cached = await cache.match(req, { ignoreSearch: true });
-      if (cached) return cached;
-
-      // Avoid double-buffering the 99MB WASM inside SW; EngineManager caches & verifies it directly
+      // Never buffer the 99 MB WASM inside SW cache; local APK assets & EngineManager handle it
       if (isEngine) {
-        return fetch(req);
-      }
-
-      const networkResponse = await fetch(req);
-      if (networkResponse && networkResponse.ok && url.origin === self.location.origin) {
         try {
-          await cache.put(req, networkResponse.clone());
-        } catch {
-          // Storage quota fallback
+          return await fetch(req);
+        } catch (err) {
+          return new Response(`Engine asset fetch failed: ${err}`, {
+            status: 503,
+            statusText: 'Engine Asset Unavailable',
+          });
         }
       }
-      return networkResponse;
+
+      const cache = await caches.open(APP_CACHE);
+      // Prefer fresh asset/APK stream first so updated hashes are never shadowed by stale HTML
+      try {
+        const networkResponse = await fetch(req);
+        if (networkResponse && networkResponse.ok) {
+          cache.put(req, networkResponse.clone()).catch(() => {});
+          return networkResponse;
+        }
+        const cached = await cache.match(req, { ignoreSearch: true });
+        return cached || networkResponse;
+      } catch (err) {
+        const cached = await cache.match(req, { ignoreSearch: true });
+        if (cached) return cached;
+        return new Response(`Offline asset unavailable: ${err}`, {
+          status: 503,
+          statusText: 'Service Unavailable',
+        });
+      }
     })()
   );
 });

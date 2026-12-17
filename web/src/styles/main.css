@@ -1093,3 +1093,101 @@ body,
   justify-content: flex-end;
   gap: 8px;
 }
+
+.startup-loading-panel,
+.startup-error-screen {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.startup-spinner {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 3px solid var(--border);
+  border-top-color: var(--gold);
+  animation: ashlokSpin 0.9s linear infinite;
+  margin-bottom: 14px;
+}
+
+@keyframes ashlokSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.startup-title {
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: var(--text);
+}
+
+.startup-subtitle {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.startup-error-card {
+  width: 100%;
+  max-width: 520px;
+  background: var(--surface);
+  border: 1px solid rgba(239, 68, 68, 0.55);
+  border-radius: 14px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.startup-error-heading {
+  font-size: 16px;
+  font-weight: 800;
+  color: #fca5a5;
+}
+
+.startup-error-message {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.startup-error-details {
+  max-height: 180px;
+  overflow: auto;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0;
+}
+
+.engine-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  background: rgba(239, 68, 68, 0.14);
+  border-bottom: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fecaca;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.engine-error-banner-text {
+  flex: 1;
+  min-width: 0;
+}

@@ -467,3 +467,58 @@ test('5. Explain This Move recalculates both moves at explanation depth (after d
     await engine.close();
   }
 });
+
+test('6. Production www/index.html uses real bundled assets instead of dev /src/main.ts', () => {
+  const wwwRoot = path.resolve(__dirname, '../../app/src/main/assets/www');
+  const htmlPath = path.join(wwwRoot, 'index.html');
+  assert.ok(fs.existsSync(htmlPath), `Missing production index.html at ${htmlPath}`);
+
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  assert.ok(!html.includes('/src/main.ts'), 'Production index.html must not reference dev /src/main.ts');
+  assert.ok(html.includes('__ASHLOK_APP_READY__'), 'Production index.html must initialize startup readiness flag');
+
+  const scriptMatch = html.match(/src=["'](\.\/assets\/[^"']+\.js)["']/);
+  const cssMatch = html.match(/href=["'](\.\/assets\/[^"']+\.css)["']/);
+  assert.ok(scriptMatch, 'Expected bundled ./assets/*.js script reference in production index.html');
+  assert.ok(cssMatch, 'Expected bundled ./assets/*.css stylesheet reference in production index.html');
+
+  const jsFile = path.join(wwwRoot, scriptMatch![1].replace(/^\.\//, ''));
+  const cssFile = path.join(wwwRoot, cssMatch![1].replace(/^\.\//, ''));
+  assert.ok(fs.existsSync(jsFile), `Referenced JS bundle missing on disk: ${jsFile}`);
+  assert.ok(fs.existsSync(cssFile), `Referenced CSS bundle missing on disk: ${cssFile}`);
+
+  const jsContent = fs.readFileSync(jsFile, 'utf8');
+  assert.ok(jsContent.includes('__ASHLOK_APP_READY__'), 'Bundled JS must set __ASHLOK_APP_READY__');
+  assert.ok(jsContent.includes('GAME ANALYSIS') && jsContent.includes('PLAY ENGINE'), 'Both main sections must be present in bundle');
+});
+
+test('7. Failed Stockfish initialization reports error state cleanly without crashing EngineManager', async () => {
+  const { EngineManager } = await import('../src/engine/EngineManager.ts');
+  const originalWindow = (globalThis as Record<string, unknown>).window;
+  const originalWorker = (globalThis as Record<string, unknown>).Worker;
+  const originalFetch = globalThis.fetch;
+
+  try {
+    (globalThis as Record<string, unknown>).window = {
+      location: { hostname: 'appassets.androidplatform.net', href: 'https://appassets.androidplatform.net/index.html' },
+      setTimeout,
+      clearTimeout,
+    };
+    (globalThis as Record<string, unknown>).Worker = class MockWorker {};
+    globalThis.fetch = (async () =>
+      new Response('Not found', { status: 404, statusText: 'Not Found' })) as typeof fetch;
+
+    const mgr = EngineManager.getInstance();
+    await assert.rejects(() => mgr.ensureReady(true), /HTTP 404|missing or unreadable/);
+    const telemetry = mgr.getTelemetry();
+    assert.equal(telemetry.status, 'error');
+    assert.ok(telemetry.errorMessage && telemetry.errorMessage.includes('404'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalWorker === undefined) delete (globalThis as Record<string, unknown>).Worker;
+    else (globalThis as Record<string, unknown>).Worker = originalWorker;
+    if (originalWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = originalWindow;
+  }
+});
+

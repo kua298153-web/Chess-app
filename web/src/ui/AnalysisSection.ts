@@ -128,7 +128,10 @@ export class AnalysisSection {
   constructor(root: HTMLElement, engine: EngineManager) {
     this.root = root;
     this.engine = engine;
+    this.currentGame = createSampleMasterGame();
+    this.savedGames = [this.currentGame];
     this.renderShell();
+    this.syncUiAfterPositionChange();
     void this.initData();
   }
 
@@ -156,7 +159,7 @@ export class AnalysisSection {
 
           <div class="engine-strip">
             <div class="engine-strip-top">
-              <div class="engine-telemetry" id="analysis-engine-meta">Stockfish 19 · Ready</div>
+              <div class="engine-telemetry" id="analysis-engine-meta">Stockfish 19 · Standby</div>
               <div class="engine-actions">
                 <button type="button" class="pill-btn accent" id="btn-infinite-toggle">Infinite</button>
                 <button type="button" class="pill-btn gold" id="btn-full-analyze">Analyze Game</button>
@@ -220,23 +223,35 @@ export class AnalysisSection {
   }
 
   private async initData(): Promise<void> {
-    this.savedGames = await loadAllGamesFromDb();
-    if (this.savedGames.length > 0) {
-      this.currentGame = this.savedGames[0];
-    } else {
-      this.currentGame = createSampleMasterGame();
-      await saveGameToDb(this.currentGame);
-      this.savedGames = [this.currentGame];
+    try {
+      const loaded = await loadAllGamesFromDb();
+      if (loaded.length > 0) {
+        this.savedGames = loaded;
+        this.currentGame = loaded[0];
+        this.activeNodeId = null;
+        this.syncUiAfterPositionChange();
+      } else {
+        await saveGameToDb(this.currentGame);
+        this.savedGames = [this.currentGame];
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn('[AnalysisSection] IndexedDB unavailable, using in-memory storage:', msg);
+      this.statusNotice = `Offline database unavailable (${msg}). Changes remain active in memory.`;
+      this.renderActiveTab();
     }
-    this.activeNodeId = null;
-    this.syncUiAfterPositionChange();
   }
 
   async loadExternalGame(game: StoredGame): Promise<void> {
     await this.stopAllAnalysis();
     this.currentGame = game;
-    await saveGameToDb(game);
-    this.savedGames = await loadAllGamesFromDb();
+    try {
+      await saveGameToDb(game);
+      this.savedGames = await loadAllGamesFromDb();
+    } catch (err) {
+      console.warn('[AnalysisSection] Failed saving external game to IndexedDB:', err);
+      this.savedGames = [game, ...this.savedGames.filter((g) => g.id !== game.id)];
+    }
     this.activeNodeId = null;
     this.replaySession = null;
     this.activeTab = 'moves';
@@ -562,10 +577,17 @@ export class AnalysisSection {
 
     this.infiniteActive = true;
     this.updateActionButtons();
-    await this.engine.startInfiniteAnalysis(this.getActivePositionFen(), 3, (lines) => {
-      this.infiniteLines = lines;
-      this.drawEvalAndLines(lines);
-    });
+    try {
+      await this.engine.startInfiniteAnalysis(this.getActivePositionFen(), 3, (lines) => {
+        this.infiniteLines = lines;
+        this.drawEvalAndLines(lines);
+      });
+    } catch (err) {
+      this.infiniteActive = false;
+      this.statusNotice = `Engine error: ${err instanceof Error ? err.message : 'failed to start infinite search'}`;
+      this.updateActionButtons();
+      this.renderActiveTab();
+    }
   }
 
   private async toggleFullGameAnalysis(targetDepth: number): Promise<void> {

@@ -8,9 +8,39 @@
     />
     <meta name="theme-color" content="#0B0E14" />
     <title>ASHLOK CHESS</title>
+    <script>
+      window.__ASHLOK_APP_READY__ = false;
+      window.__ASHLOK_BOOT_STATE__ = 'loading';
+      window.__ASHLOK_BOOT_ERRORS__ = [];
+      (function () {
+        function recordBootError(kind, msg, src, line, col, err) {
+          var detail = msg + (src ? ' (' + src + ':' + (line || 0) + ':' + (col || 0) + ')' : '');
+          if (err && err.stack) detail += '\n' + err.stack;
+          console.error('[ASHLOK BOOT ' + kind + ']', detail);
+          window.__ASHLOK_BOOT_ERRORS__.push(detail);
+          if (!window.__ASHLOK_APP_READY__ && window.__ashlokShowFatalStartupError) {
+            window.__ashlokShowFatalStartupError(msg, detail);
+          }
+        }
+        window.addEventListener('error', function (ev) {
+          recordBootError('ERROR', ev.message || 'Uncaught script error', ev.filename, ev.lineno, ev.colno, ev.error);
+        });
+        window.addEventListener('unhandledrejection', function (ev) {
+          var reason = ev.reason;
+          var msg = reason && reason.message ? reason.message : String(reason || 'Unhandled promise rejection');
+          recordBootError('REJECTION', msg, '', 0, 0, reason);
+        });
+      })();
+    </script>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <div class="startup-loading-panel" role="status" aria-live="polite">
+        <div class="startup-spinner" aria-hidden="true"></div>
+        <div class="startup-title">ASHLOK CHESS</div>
+        <div class="startup-subtitle">Preparing board and analysis workspace…</div>
+      </div>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
